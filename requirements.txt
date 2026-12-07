@@ -1,0 +1,23 @@
+# Core parsing
+beautifulsoup4==4.15.0
+lxml==6.1.2
+pdfplumber==0.11.10
+pymupdf==2.1
+python-docx==1.2.0
+openpyxl==3.1.5
+pandas==3.0.6
+Pillow==12.3.0
+
+# Validation
+pydantic==2.13.5
+jsonschema==4.26.0
+
+# Browser automation (form filling)
+DrissionPage==4.1.1.4
+
+# Gemini (primary extractor)
+google-genai
+python-dotenv
+
+# Tests
+pytest==9.1.1

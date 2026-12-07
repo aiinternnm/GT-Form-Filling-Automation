@@ -1,0 +1,6 @@
+{
+  "_help": "Map a customer name as it appears in orders/emails to the EXACT party name in the GT form. Keys starting with an underscore are ignored.",
+  "_note": "TEMPORARY: Amicus is not a party in the form yet, so its orders go to the test party. Remove the Amicus line once the real party exists.",
+  "Harris Chandigarh": "Harris",
+  "Amicus Technology Pvt Ltd": "Test Party Name"
+}
