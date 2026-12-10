@@ -11,6 +11,7 @@ import argparse
 import dataclasses
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -26,6 +27,7 @@ from processing.cross_check import find_clashes
 from processing.document_parser import parse_document
 from processing.email_parser import parse_email_file
 from processing.excel_parser import parse_excel
+from processing import email_signals
 from processing.file_classifier import FileKind, classify_file
 from processing.file_scanner import FileScanner, ScannedFile
 from processing.image_parser import parse_image
@@ -79,8 +81,14 @@ class Unit:
     # The customer found in the email text (matched to the form's party list), if any
     party_hint: str | None = None
     party_hint_used: bool = False
+    # every party name Python took from a file name / email text (one per store sheet)
+    hinted_parties: set[str] = dataclasses.field(default_factory=set)
     # (failure folder, message) when the unit is not a GT order at all: not sent to Gemini
     skip: tuple[str, str] | None = None
+    # the sentence of the email that cancels the order (Python's text scan or Gemini's reading)
+    cancelled: str | None = None
+    # the sentence saying the delivery address will be sent later
+    address_pending: str | None = None
 
 
 def _annotate_order(order: Any, unit: "Unit") -> None:
@@ -100,9 +108,10 @@ def _annotate_order(order: Any, unit: "Unit") -> None:
             f"'{order.customer}' matched to the form party '{snapped}'"
         )
         order.customer = snapped
-    elif unit.party_hint_used and order.customer == unit.party_hint:
+    elif unit.party_hint_used and order.customer in (unit.hinted_parties | {unit.party_hint}):
         order.reconciliation["customer_source"] = (
-            "recognised in the email text and matched to a party of the GT form"
+            "recognised from the sheet's file name / the email text and matched to a party "
+            "of the GT form"
         )
     try:
         apply_catalog(order)
@@ -230,21 +239,64 @@ def _report_attachment_links(links: list[AttachmentLink]) -> list[dict[str, Any]
 
 def _unit_party_hint(unit: Unit) -> str | None:
     """The customer named in the unit's email text / file names, if one party clearly fits."""
-    from processing.parties import find_party_in_text
+    from processing.parties import find_party_in_text, find_party_partial
 
     parts: list[str] = []
+    labels: list[str] = []  # file names and subjects: short, name-like text
     for document in unit.documents:
-        parts.append(str(document.metadata.get("relative_path", document.path.name)))
+        name = str(document.metadata.get("relative_path", document.path.name))
+        parts.append(name)
+        labels.append(_file_stem(name))
         if document.file_type not in {"xlsx", "xls", "csv"}:
             parts.append((document.text or "")[:4000])
             parts.extend(message.subject or "" for message in document.messages)
-    from processing.parties import staff_names
-
+            labels.extend(message.subject or "" for message in document.messages)
     text = " ".join(parts)
     try:
-        return find_party_in_text(text, exclude=staff_names(text))
+        staff = _unit_staff(unit)
+        found = find_party_in_text(text, exclude=staff)
+        if found:
+            return found
+        # the customer's shorthand ("Saravana Padi") rarely holds the form's whole name
+        return find_party_partial(" ".join(labels), exclude=staff)
     except Exception:  # a recognition problem must never stop the run
         get_logger().exception("Party recognition failed for %s", unit.label)
+        return None
+
+
+def _file_stem(name: str) -> str:
+    """A file name without folders, the 'email::' prefix of an attachment, and the extension."""
+    stem = name.replace("\\", "/").split("/")[-1].split("::")[-1]
+    return re.sub(r"\.[A-Za-z0-9]{2,5}$", "", stem)
+
+
+def _unit_staff(unit: Unit) -> set[str]:
+    """Nasher Miles employees named in the unit's emails (never the customer)."""
+    from processing.parties import staff_names
+
+    text = " ".join(
+        (document.text or "")[:6000] + " " + " ".join(str(m.sender or "") for m in document.messages)
+        for document in unit.documents
+    )
+    return staff_names(text)
+
+
+def _document_party_hint(unit: Unit, document: Any) -> str | None:
+    """The customer a single document's own file name points to ("Saravana Padi PO.xlsx").
+
+    A retailer sends one sheet per store and each store is its own party in the form, so the
+    sheet's name, not the whole email, decides which party its lines belong to.
+    """
+    from processing.parties import find_party_in_text, find_party_partial
+
+    stem = _file_stem(str(document.metadata.get("attachment_name") or document.metadata.get(
+        "relative_path", document.path.name
+    )))
+    try:
+        staff = _unit_staff(unit)
+        return find_party_in_text(stem, exclude=staff) or find_party_partial(stem, exclude=staff)
+    except Exception:
+        get_logger().exception("Party recognition failed for %s", document.path)
         return None
 
 
@@ -260,10 +312,90 @@ def _split_is_ambiguous(unit: Unit, order: Any) -> str | None:
     documents = {snapshot.document_source_id for snapshot in unit.snapshots if snapshot.lines}
     if len(documents) < 2:
         return None
+    party_of: dict[str, str | None] = {}
+    for snapshot in unit.snapshots:
+        if snapshot.lines:
+            party_of.setdefault(snapshot.document_source_id, snapshot.party)
+    parties = list(party_of.values())
+    if all(parties) and len(set(parties)) == len(parties):
+        return None  # every document names a different party: separate orders, not one
     return (
         f"{len(documents)} documents carry order lines and there is no GT number to tell the "
         "deliveries apart; Python cannot decide whether they are one order or several."
     )
+
+
+def _split_by_python_parties(orders: list[Any], unit: Unit) -> list[Any]:
+    """Split a Gemini order that merged several stores under one name.
+
+    A retailer sends one sheet per store, and each store is a separate party in the form.
+    When Gemini returns ONE order (customer "Saravana", not a form party) with several
+    delivery groups, and Python read each sheet as its own order for a recognised party, the
+    groups are matched to those orders by quantity and value; when every group matches a
+    different party, the order is split by party. Any doubt leaves the order untouched.
+    """
+    try:
+        from processing.parties import load_party_list, snap_to_form_party
+        from processing.utils import round_money, stable_hash
+
+        known = {name.lower() for name in load_party_list()}
+        python_parties = [
+            (order.customer, order.total_quantity, order.total_order_value)
+            for order in unit.python_orders
+            if order.customer.lower() in known
+        ]
+        if len({party for party, _, _ in python_parties}) < 2:
+            return orders
+        result: list[Any] = []
+        for order in orders:
+            if (
+                len(order.gt_orders) < 2
+                or order.customer.lower() in known
+                or snap_to_form_party(order.customer)
+            ):
+                result.append(order)
+                continue
+            taken: set[str] = set()
+            assigned: list[str] = []
+            for gt in order.gt_orders:
+                party = next(
+                    (
+                        p for p, qty, value in python_parties
+                        if p not in taken and qty == gt.total_quantity and abs(value - gt.total_price) <= 1.0
+                    ),
+                    None,
+                )
+                if party is None:
+                    break
+                taken.add(party)
+                assigned.append(party)
+            if len(assigned) != len(order.gt_orders) or len(set(assigned)) < 2:
+                result.append(order)
+                continue
+            for party in dict.fromkeys(assigned):
+                group = [gt for gt, owner in zip(order.gt_orders, assigned) if owner == party]
+                result.append(
+                    dataclasses.replace(
+                        order,
+                        customer=party,
+                        gt_orders=group,
+                        total_quantity=round(sum(gt.total_quantity for gt in group), 4),
+                        total_order_value=round_money(sum(gt.total_price for gt in group)) or 0.0,
+                        order_id=stable_hash(f"{party}|{[gt.gt_number for gt in group]}|{len(result)}")[:10],
+                        reconciliation={
+                            **order.reconciliation,
+                            "customer_as_written": order.customer,
+                            "customer_source": (
+                                f"Gemini merged several stores as '{order.customer}'; split by "
+                                "store using the sheet file names"
+                            ),
+                        },
+                    )
+                )
+        return result
+    except Exception:  # never stop an order over name matching
+        get_logger().exception("Splitting the order by store failed for %s", unit.label)
+        return orders
 
 
 def _self_consistent(validation: Any) -> bool:
@@ -592,12 +724,30 @@ def main(argv: list[str] | None = None) -> int:
         # The customer of a PO sheet / one-line email comes from the email text, matched to
         # the form's party list (config/party_list.json); only a clear unique match counts.
         unit.party_hint = _unit_party_hint(unit)
+        # what the email says in words: a cancellation, or "the address will be shared later"
+        unit.cancelled = email_signals.scan_documents(unit.documents, email_signals.find_cancellation)
+        unit.address_pending = email_signals.scan_documents(
+            unit.documents, email_signals.find_address_pending
+        )
+        if unit.cancelled:
+            logger.warning("%s says the order is cancelled: %s", unit.label, unit.cancelled)
         # only when Python found no party anywhere in the unit: a recognised name must never
-        # compete with (or overwrite) a party the system email itself states
-        if unit.party_hint and not any(snapshot.party for snapshot in unit.snapshots):
+        # compete with (or overwrite) a party the system email itself states. A sheet's own
+        # file name wins over the unit-wide guess: one sheet per store = one party per sheet.
+        if not any(snapshot.party for snapshot in unit.snapshots):
+            by_source = {document.source_id: document for document in unit.documents}
+            document_hints: dict[str, str | None] = {}
             for snapshot in unit.snapshots:
-                if snapshot.lines and not snapshot.party:
-                    snapshot.party = unit.party_hint
+                if not snapshot.lines or snapshot.party:
+                    continue
+                source = snapshot.document_source_id
+                if source not in document_hints:
+                    document = by_source.get(source)
+                    document_hints[source] = _document_party_hint(unit, document) if document else None
+                party = document_hints[source] or unit.party_hint
+                if party:
+                    snapshot.party = party
+                    unit.hinted_parties.add(party)
                     unit.party_hint_used = True
         try:
             unit_orders = reconciler.reconcile(unit.snapshots, unit.documents)
@@ -737,6 +887,8 @@ def main(argv: list[str] | None = None) -> int:
                 "label": unit.label,
                 "files": unit.files,
                 "skipped": unit.skip[0] if unit.skip else None,
+                "cancelled": unit.cancelled,
+                "address_pending": unit.address_pending,
                 "customer_from_email_text": unit.party_hint if unit.party_hint_used else None,
                 "orders_filled_from": [
                     {
@@ -787,7 +939,11 @@ def main(argv: list[str] | None = None) -> int:
             for relative in unit.files:
                 if unit.skip:
                     reasons[relative] = unit.skip
-                elif gemini_error and not produced_by_file.get(relative, False):
+                elif (
+                    gemini_error
+                    and "returned no orders" not in gemini_error  # it answered: nothing to order
+                    and not produced_by_file.get(relative, False)
+                ):
                     reasons[relative] = (
                         "gemini_unavailable",
                         "Python found no order in this file and Gemini could not read it "
@@ -806,7 +962,13 @@ def main(argv: list[str] | None = None) -> int:
         filed = {}
 
     if not args.no_fill:
-        failures = _fill_forms(fill_records, fill_review=args.fill_review, settings=settings)
+        failures = _fill_forms(
+            fill_records,
+            fill_review=args.fill_review,
+            settings=settings,
+            cancelled={unit.label: unit.cancelled for unit in units if unit.cancelled},
+            address_pending={unit.label: unit.address_pending for unit in units if unit.address_pending},
+        )
         if move_files and failures:
             _refile_fill_failures(settings, units, filed, failures, run_id)
         elif failures:
@@ -934,8 +1096,11 @@ def _run_gemini_step(
         orders, error = results[index]
         records: list[dict[str, Any]] = []
         if orders is not None:
+            orders = _split_by_python_parties(orders, unit)
             for order in orders:
                 _annotate_order(order, unit)
+                if order.reconciliation.get("cancelled") and not unit.cancelled:
+                    unit.cancelled = str(order.reconciliation["cancelled"])[:240]
             # Both extractors produced an order but disagree: trust neither. The file is
             # filed under failed/ and is not filled (Python without orders = no opinion).
             # Only a Python order that adds up on its own can contradict Gemini; one that
@@ -1179,6 +1344,8 @@ FAILURE_REASONS = (
     "gemini_unavailable",     # Gemini was out of quota/overloaded and Python alone is not sure
     "needs_manual_review",    # order extracted but validation blocks filling it
     "missing_information",   # order extracted, but the form needs data the sources lack (address)
+    "cancelled_order",        # the email cancels / withdraws the order: nothing is filled
+    "price_mismatch",         # the form cannot give the price the order states: nothing is previewed
     "form_fill_error",        # the GT form could not be filled for another reason
 )
 
@@ -1212,6 +1379,18 @@ def _refile_fill_failures(
         elif category == "missing_information":
             lead = "The order was extracted but the form needs information the files do not contain:"
             what = "Order incomplete"
+        elif category == "cancelled_order":
+            lead = (
+                "The email says this order is cancelled, so the form was not filled. If it is "
+                "still wanted, remove the cancelling message or fill it by hand:"
+            )
+            what = "Order cancelled"
+        elif category == "price_mismatch":
+            lead = (
+                "The form cannot give the price the order states, so no preview was opened (the "
+                "tab is left filled in Chrome for a person):"
+            )
+            what = "Price mismatch"
         else:
             lead = "The order was extracted but could not be put into the GT form:"
             what = "Form fill failed"
@@ -1244,8 +1423,24 @@ def _review_reason_text(record: dict[str, Any]) -> str:
     return "; ".join(str(reason) for reason in reasons) + ("." if reasons else "")
 
 
+def _stamp_order_json(path: str, key: str, value: str) -> None:
+    """Record a fact about the source emails in the order JSON (read later by the form filler)."""
+    try:
+        file = Path(path)
+        data = json.loads(file.read_text(encoding="utf-8"))
+        data.setdefault("reconciliation", {})[key] = value
+        file.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except (OSError, ValueError):
+        get_logger().exception("Could not record %s in %s", key, path)
+
+
 def _fill_forms(
-    order_records: list[dict[str, Any]], *, fill_review: bool, settings: Settings
+    order_records: list[dict[str, Any]],
+    *,
+    fill_review: bool,
+    settings: Settings,
+    cancelled: dict[str, str] | None = None,
+    address_pending: dict[str, str] | None = None,
 ) -> list[tuple[dict[str, Any], str, str]]:
     """Fill the GT Sales Order Form: one browser tab per order, each left on its preview.
 
@@ -1261,6 +1456,12 @@ def _fill_forms(
         if not record.get("output_file"):
             continue
         source = record.get("unit") or "?"
+        if cancelled and source in cancelled:
+            print(f"Skipping form fill (the email cancels the order): {record['customer']} <- {source}")
+            failures.append((record, "cancelled_order", f"The email says: \"{cancelled[source]}\"."))
+            continue
+        if address_pending and source in address_pending:
+            _stamp_order_json(record["output_file"], "address_pending", address_pending[source])
         if record.get("validation", {}).get("requires_manual_review") and not fill_review:
             print(f"Skipping form fill (needs manual review): {record['customer']} <- {source}")
             problems = record.get("validation", {}).get("errors") or [
@@ -1335,6 +1536,7 @@ def _fill_forms(
                         "preview_clicked": result.submitted,
                         "preview_open": result.preview_open,
                         "error": result.error,
+                        "notes": list(getattr(result, "notes", []) or []),
                     }
                 )
                 + "\n"
@@ -1357,6 +1559,8 @@ def _fill_forms(
         elif result.preview_open:
             waiting += 1
             print(f"  {tab}: WAITING for your Confirm/Cancel  {who}, {result.skus_filled} SKUs{source}")
+            for note in getattr(result, "notes", []) or []:
+                print(f"      CHECK: {note}")
         else:
             print(
                 f"  {tab}: FILLED but the preview did not open - check this tab  "

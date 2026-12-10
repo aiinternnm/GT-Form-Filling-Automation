@@ -34,6 +34,21 @@ os.environ.pop("GT_REPORTS_DIR", None)
 os.environ.pop("GT_LOGS_DIR", None)
 os.environ.pop("GT_ORDERS_DIR", None)
 
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _fresh_gemini_key_state():
+    """Which API keys are 'exhausted' is remembered on disk: never carry it between tests."""
+    from processing import gemini_extractor
+
+    gemini_extractor.reset_key_state()
+    gemini_extractor.reset_overload()
+    yield
+    gemini_extractor.reset_key_state()
+    gemini_extractor.reset_overload()
+
+
 SAMPLE_MHTML = ROOT / "tests" / "fixtures" / "emails" / "GT sample (Bhavya).mhtml"
 SAMPLE_PDF = (
     ROOT

@@ -24,7 +24,7 @@ import os
 import re
 import time
 from datetime import date
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +70,8 @@ class FillResult:
     preview_open: bool = False  # the preview window is showing, waiting for Confirm/Cancel
     tab_number: int | None = None  # 1-based position of the order in this batch
     category: str | None = None  # failure folder when the cause is known (e.g. missing_information)
+    # things the human must check in the preview (e.g. an address the form supplied)
+    notes: list[str] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
@@ -246,6 +248,44 @@ def _pick_from(container, css: str, wanted: str, timeout: float = 6.0):
     return _wait_for(find, timeout)
 
 
+def _pick_sku(container, css: str, sku: str, nth: int = 0, timeout: float = 6.0):
+    """Click the suggestion for exactly this SKU code.
+
+    "NMH2409346HS" is also the start of the set "NMH2409346HSM": a plain 'contains' match took
+    the set, and the form never accepted the single bag. Candidates are ranked: the item that
+    is exactly the code, then items whose first word is the code, then items that start with
+    it followed by a non-letter, and only last any item that contains it. `nth` takes the next
+    candidate when the form did not accept the first pick.
+    """
+    wanted = sku.strip().lower()
+
+    def ranked():
+        items = [i for i in container.eles(css, timeout=0.2) if (i.text or "").strip()]
+        exact, regular, first_word, prefixed, contains = [], [], [], [], []
+        for item in items:
+            text = item.text.strip().lower()
+            words = re.split(r"[\s|,;()\[\]]+", text)
+            if text == wanted:
+                exact.append(item)
+            elif wanted + "_reg" in words:
+                regular.append(item)
+            elif wanted in words:  # "<name> - <code>" or "<code> - <name>": the code is a word of its own
+                first_word.append(item)
+            elif re.match(re.escape(wanted) + r"(?![a-z0-9_])", text):
+                prefixed.append(item)
+            elif wanted in text:
+                contains.append(item)
+        return exact + first_word + regular + prefixed + contains
+
+    def find():
+        found = ranked()
+        if not found:
+            return None
+        return found[min(nth, len(found) - 1)]
+
+    return _wait_for(find, timeout)
+
+
 _PARTY_FILLER_WORDS = {
     "pvt", "private", "ltd", "limited", "llp", "inc", "co", "company", "corp", "the", "and",
     "of", "m", "s", "ms", "mr",
@@ -380,6 +420,12 @@ def _select_party_from_list(ctx, box, dropdown, customer: str, names: list[str])
     else:
         chosen, ranked = best_party(customer, names)
         if chosen is None:
+            # "Saravana T Nagar" is not similar to "THE LEGEND NEW SARAVANA STORES (T Nagar)" as
+            # a whole, but its distinctive words point to exactly one party
+            from processing.parties import find_party_partial
+
+            chosen = find_party_partial(customer, {n: n for n in names}, min_coverage=0.66)
+        if chosen is None:
             closest = ", ".join(f"{n} ({s:.2f})" for s, n in ranked[:5] if s > 0)
             raise FormFillError(
                 f"No party in the form clearly matches '{customer}' (checked {len(names)} parties)."
@@ -506,6 +552,177 @@ def _num_text(value: Any) -> str:
     return str(int(number)) if number == int(number) else str(number)
 
 
+ABOVE_CSP = "PRICE ABOVE CSP:"
+NO_CSP = "NO CSP IN FORM:"
+FREE_ITEM = "FREE / TOKEN-PRICE ITEM:"
+UNUSUAL_DISCOUNT = "UNUSUAL DISCOUNT:"
+
+HIGH_DISCOUNT_PERCENT = 60.0  # a discount above this is flagged: it is rarely what a distributor gets
+FREE_DISCOUNT_PERCENT = 99.0  # a price this far below the CSP is a free / token-price item (e.g. Rs 1)
+
+
+_SET_INPUT_JS = (
+    "this.removeAttribute('readonly');"
+    "this.value = arguments[0];"
+    "this.dispatchEvent(new Event('input', {bubbles: true}));"
+    "this.dispatchEvent(new Event('change', {bubbles: true}));"
+)
+
+
+def _enter(box, text: str) -> None:
+    """Put `text` into a pencil-protected input and make sure the form took it.
+
+    First the way a person does it (the box's own pencil, then typing). When the value read back
+    is not what was typed (the pencil was in the other state, or the form re-locked the box), the
+    value is set directly and the `input` event the form listens for is fired.
+    """
+    _unlock(box)
+    box.click()
+    box.input(text, clear=True)
+    time.sleep(0.15)
+    if str(box.value or "").strip() != text:
+        try:
+            box.run_js(_SET_INPUT_JS, text)
+        except Exception:
+            logger.warning("Could not set %s directly", text)
+
+
+def _set_csp(card, value: float) -> None:
+    csp = card.ele('css:input[name="skuCsp"]', timeout=1)
+    if csp:
+        _enter(csp, _num_text(value))
+
+
+def _settled_csp(card) -> float:
+    """The CSP the form shows for the picked SKU, once the form has loaded it.
+
+    The CSP box is filled a moment after the SKU is chosen (it is 0 / blank before). Reading it
+    too early made the discount calculation skip the line, and the form then applied its own
+    default discount without a word. Waits (about 4 s) until the value is above 0 and unchanged.
+    """
+    box = card.ele('css:input[name="skuCsp"]', timeout=1)
+    if not box:
+        return 0.0
+    previous = None
+    for _ in range(16):
+        value = _float_or_none(box.value) or 0.0
+        if value > 0 and value == previous:
+            return value
+        previous = value if value > 0 else None
+        time.sleep(0.25)
+    return _float_or_none(box.value) or 0.0
+
+
+def _unlock(box) -> None:
+    """Make a pencil-protected input editable: click the pencil that sits NEXT TO this input.
+
+    A SKU card has three of them (CSP, discount, total value), each in its own
+    `.editable-wrapper`; the first pencil of the card belongs to the CSP, so clicking "the card's
+    pencil" left the discount locked and every typed discount was silently dropped.
+    """
+    if box.attr("readonly") is None:
+        return
+    wrapper = box.parent("css:.editable-wrapper", timeout=0.5)
+    pencil = wrapper.ele("css:.editable-btn", timeout=0.5) if wrapper else None
+    if pencil:
+        pencil.click()
+        time.sleep(0.2)
+
+
+def _set_discount(card, discount: float) -> None:
+    disc = card.ele('css:input[name="skuDiscount"]', timeout=1)
+    if not disc:
+        return
+    shown = (disc.value or "").strip()
+    if shown != _num_text(discount):
+        _enter(disc, _num_text(discount))
+
+
+def _is_free_line(line: dict[str, Any]) -> bool:
+    """The order states a price of exactly 0 (free of cost): an unknown price is None, not 0."""
+    return line.get("Unit_Price") is not None and _float_or_none(line.get("Unit_Price")) == 0.0
+
+
+def _retry_discount(card, line: dict[str, Any]) -> bool:
+    """The price did not match: compute the discount again from the CSP the form shows now."""
+    unit_price = line.get("Unit_Price")
+    if _is_free_line(line):
+        _set_discount(card, 100)
+        return True
+    csp = _settled_csp(card)
+    if not unit_price:
+        return False
+    if csp <= 0:  # the form has no CSP for this SKU: the order's price becomes the CSP
+        _set_csp(card, float(unit_price))
+        _set_discount(card, 0)
+        return True
+    needed = round((1 - float(unit_price) / csp) * 100, 3)
+    if not -100 <= needed <= 100:
+        return False
+    _set_discount(card, needed)
+    return True
+
+
+def _is_flat_price(card) -> bool:
+    """The form shows "Flat price (no sku_csp rate set) - no distributor discount" on such a card:
+    its discount box is locked and ignored, so the CSP is the only way to set the price."""
+    try:
+        text = card.run_js("return this.innerText") or ""
+    except Exception:
+        return False
+    return "flat price" in str(text).lower()
+
+
+def _price_via_csp(card, line: dict[str, Any]) -> bool:
+    """Type the order's unit price into the CSP box (no discount): for a SKU the form has no
+    discountable list price for (flat price / no CSP)."""
+    unit_price = line.get("Unit_Price")
+    if not unit_price:
+        return False
+    _set_csp(card, float(unit_price))
+    _set_discount(card, 0)
+    return True
+
+
+def _repair_price(card, line: dict[str, Any], csp_typed: list[str]) -> str | None:
+    """None when the form shows the order's price for this line (after repairing it if needed),
+    else why it does not. Ladder: discount (unless the card is flat-price), then the CSP box."""
+    problem = _price_problem(card, line)
+    if not problem:
+        return None
+    flat = _is_flat_price(card)
+    if not flat and _retry_discount(card, line):
+        problem = _price_problem(card, line)
+        if not problem:
+            return None
+    if _price_via_csp(card, line):
+        csp_typed.append(
+            f"{line.get('SKU')}: {'flat-price SKU' if flat else 'no usable discount'}, the order's "
+            f"price {_num_text(line.get('Unit_Price'))} was typed into the CSP box"
+        )
+        problem = _price_problem(card, line)
+        if not problem:
+            return None
+        csp_typed.pop()
+    return problem
+
+
+def _final_price_pass(ctx, gt_orders: list[dict[str, Any]], labels: list[str], csp_typed: list[str]) -> list[str]:
+    """Read every line's price back once more, after everything else is filled: the form resets
+    some values late (a slow price lookup finishing after the discount was typed)."""
+    problems: list[str] = []
+    for g, gt in enumerate(gt_orders):
+        cards = _blocks(ctx)[g].eles("css:.sku-container", timeout=0.5)
+        for k, line in enumerate(gt.get("order_lines", [])):
+            if k >= len(cards):
+                break
+            problem = _repair_price(cards[k], line, csp_typed)
+            if problem:
+                print(f"  [{labels[g]}] PRICE MISMATCH {problem}")
+                problems.append(f"[{labels[g]}] {problem}")
+    return problems
+
+
 def _fill_sku(card, line: dict[str, Any]) -> list[str]:
     sku = str(line.get("SKU") or "").strip()
     if not sku:
@@ -514,22 +731,28 @@ def _fill_sku(card, line: dict[str, Any]) -> list[str]:
     box = card.ele("css:.sku-search-input", timeout=3)
     # Pick the SKU, then check that the form really took it (its hidden skuCode field);
     # a dropdown click occasionally does not register, so redo the pick a few times.
-    for attempt in range(1, 4):
+    candidate = 0  # which suggestion to click; the next one only when the form took a different item
+    for attempt in range(1, 5):
         box.click()
         box.input(sku, clear=True)
+        time.sleep(0.4)  # let the list finish filtering, so the item clicked is not a stale one
         dropdown = card.ele("css:.sku-search-dropdown", timeout=2)
-        opt = _pick_from(dropdown, "css:.sku-search-item", sku)
+        opt = _pick_sku(dropdown, "css:.sku-search-item", sku, nth=candidate)
         if opt is None:
             raise FormFillError(f"SKU '{sku}' did not appear in the suggestions.")
         opt.click()
         time.sleep(0.6)
         code_box = card.ele('css:input[name="skuCode"]', timeout=1)
         taken = (code_box.value or "").strip().upper() if code_box else sku.upper()
-        if taken == sku.upper():
+        if taken in (sku.upper(), sku.upper() + "_REG"):
+            # the form lists some products only as "<code>_REG": same item, same description
             break
+        if taken:  # a different item was taken (e.g. the "_V" listing): try the next suggestion
+            candidate += 1
+        # nothing taken: the click did not register, so the same suggestion is clicked again
         logger.warning("SKU %s was not taken by the form (attempt %s), picking again", sku, attempt)
     else:
-        raise FormFillError(f"The form did not accept SKU '{sku}' after 3 attempts.")
+        raise FormFillError(f"The form did not accept SKU '{sku}' after 4 attempts.")
 
     qty = card.ele('css:input[name="skuQty"]', timeout=3)
     qty.click()
@@ -537,36 +760,123 @@ def _fill_sku(card, line: dict[str, Any]) -> list[str]:
 
     warnings: list[str] = []
     discount = line.get("Discount_Percent")
-    csp_box = card.ele('css:input[name="skuCsp"]', timeout=1)
-    try:
-        form_csp = float((csp_box.value or "").strip()) if csp_box else 0.0
-    except ValueError:
-        form_csp = 0.0
     unit_price = line.get("Unit_Price")
+    form_csp = _settled_csp(card) if discount is None and unit_price else 0.0
     if discount is None and unit_price and form_csp > 0:
         # Source gave a net price only: derive the discount that reproduces it.
         needed = round((1 - float(unit_price) / form_csp) * 100, 3)
-        if 0 <= needed <= 100:
+        if needed < 0 or needed > 100:
+            # an unusual discount may only mean the CSP shown was a placeholder: look again
+            time.sleep(1.2)
+            again = _settled_csp(card)
+            if again > 0 and again != form_csp:
+                form_csp = again
+                needed = round((1 - float(unit_price) / form_csp) * 100, 3)
+        if FREE_DISCOUNT_PERCENT <= needed <= 100:
+            # a free / token-price item (e.g. a gift at Rs 1): a 99.9 % discount would look like a
+            # mistake in the preview, so the price itself is typed as the CSP, with no discount
+            _set_csp(card, float(unit_price))
+            discount = 0
+            warnings.append(
+                f"{FREE_ITEM} {sku}: the order prices it at {_num_text(unit_price)} per piece (the "
+                f"form's CSP is {_num_text(form_csp)}), so that price was entered as the CSP with no "
+                "discount"
+            )
+        elif -100 <= needed <= 100:
             discount = needed
+            if needed < 0:
+                # the form accepts a negative discount: it is how a price above the CSP is entered
+                warnings.append(
+                    f"{ABOVE_CSP} {sku}: the order's price {_num_text(unit_price)} is above the "
+                    f"form's CSP {_num_text(form_csp)}; a discount of {_num_text(needed)}% is used "
+                    "so the line total equals the order"
+                )
         else:
             warnings.append(
                 f"{sku}: source unit price {_num_text(unit_price)} cannot be reproduced "
                 f"(form CSP is {_num_text(form_csp)}, discount would be {needed}%); "
                 f"form will use its own price"
             )
-    disc = card.ele('css:input[name="skuDiscount"]', timeout=1)
-    if discount is not None and disc:
-        shown = (disc.value or "").strip()
-        if shown != _num_text(discount):
-            if disc.attr("readonly") is not None:
-                pencil = card.ele("css:.editable-btn", timeout=1)
-                if pencil:
-                    pencil.click()
-                    time.sleep(0.2)
-            disc.click()
-            disc.input(_num_text(discount), clear=True)
+    elif discount is None and unit_price:
+        # the form has no CSP for this SKU: there is no list price to deviate from, so the order's
+        # price is entered as the CSP (through its pencil) with no discount
+        _set_csp(card, float(unit_price))
+        discount = 0
+        warnings.append(
+            f"{NO_CSP} {sku}: the form has no CSP for this SKU; the order's price "
+            f"{_num_text(unit_price)} was entered as the CSP"
+        )
+    elif discount is None and _is_free_line(line):
+        discount = 100
+        warnings.append(
+            f"{FREE_ITEM} {sku}: the order lists it free of charge (price 0), so a 100% discount "
+            "was entered and the line total is 0"
+        )
+    if discount is not None and discount > HIGH_DISCOUNT_PERCENT and discount < 100 and not any(
+        w.startswith(FREE_ITEM) for w in warnings
+    ):
+        warnings.append(
+            f"{UNUSUAL_DISCOUNT} {sku}: a discount of {_num_text(discount)}% is entered "
+            "(more than usual: check the order's price or the CSP in the form)"
+        )
+    if discount is not None:
+        _set_discount(card, discount)
     logger.info("Filled SKU %s qty=%s discount=%s", sku, line.get("Quantity"), discount)
     return warnings
+
+
+def _float_or_none(text: Any) -> float | None:
+    try:
+        return float(str(text).replace(",", "").strip())
+    except ValueError:
+        return None
+
+
+def _price_tolerance(expected: float) -> float:
+    """The form shows whole rupees and a 3-decimal discount: a rupee (or 0.1 %) is rounding."""
+    return max(1.0, 0.001 * abs(expected))
+
+
+def _price_problem(card, line: dict[str, Any]) -> str | None:
+    """Why the price the form shows for this line differs from the order's, or None when it matches.
+
+    The form prices a line as CSP x (1 - discount %). A net price above the CSP cannot be reached
+    with a discount, so the form quietly applies the party's default discount instead; and a
+    discount that did not stick, or a CSP read too early, give a wrong total just as silently.
+    Reading the line total back is the only proof the preview shows what the order says.
+    """
+    unit_price = line.get("Unit_Price")
+    quantity = _float_or_none(line.get("Quantity")) or 0.0
+    if _is_free_line(line):
+        expected = 0.0
+        if quantity <= 0:
+            return None
+    elif unit_price:
+        expected = float(unit_price) * quantity
+    else:
+        expected = _float_or_none(line.get("Total_Cost_Price"))
+    if (not expected and not _is_free_line(line)) or quantity <= 0:
+        return None  # the order states no price: the form's own price is the answer
+
+    def read(name: str) -> float | None:
+        box = card.ele(f'css:input[name="{name}"]', timeout=0.5)
+        return _float_or_none(box.value) if box else None
+
+    final = None
+    for _ in range(8):  # the total is recalculated a moment after the discount is typed
+        final = read("skuFinalValue")
+        if final is not None and abs(final - expected) <= _price_tolerance(expected):
+            return None
+        time.sleep(0.3)
+    sku = line.get("SKU")
+    csp, discount = read("skuCsp"), read("skuDiscount")
+    per_unit = f"{_num_text(round(final / quantity, 2))}" if final else "no price"
+    return (
+        f"{sku}: the order says {_num_text(unit_price) if unit_price is not None else '?'} per piece "
+        f"(line total {_num_text(round(expected, 2))}) but the form prices it at {per_unit} "
+        f"(line total {_num_text(final) if final is not None else '-'}; CSP {_num_text(csp) if csp is not None else '-'}, "
+        f"discount {_num_text(discount) if discount is not None else '-'}%)"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -633,19 +943,119 @@ def _fill_shipment(block, gt: dict[str, Any]) -> list[str]:
     return notes
 
 
-def _shipments_without_address(ctx, count: int) -> list[int]:
-    """Indexes of shipment blocks whose delivery-address box is empty.
+# The form refuses to preview a shipment that lacks one of these (validateOrderForm).
+_REQUIRED_FIELDS = (
+    ("deliveryAddress", "delivery address"),
+    ("contact", "contact person"),
+    ("number", "contact number"),
+)
+_FIELD_WORDS = dict(_REQUIRED_FIELDS)
 
-    A block counts only when it has at least one text area and all are empty; if the page
-    changed and no text area is found, nothing is blocked (the form itself will complain).
+
+def _field_box(block, name: str):
+    return block.ele(f'css:[data-field="{name}"]', timeout=0.3)
+
+
+def _missing_shipment_fields(ctx, count: int) -> dict[int, list[str]]:
+    """Per shipment block (index): the required fields that are empty right now.
+
+    Only the real input of each field counts: the read-only "Last Used Address" box next to the
+    delivery address is not the delivery address. A field whose box cannot be found is not
+    reported (the page may have changed; the form itself will complain).
     """
-    missing: list[int] = []
+    missing: dict[int, list[str]] = {}
     blocks = _blocks(ctx)
     for g in range(min(count, len(blocks))):
-        boxes = blocks[g].eles("css:textarea", timeout=0.5)
-        if boxes and not any((box.value or "").strip() for box in boxes):
-            missing.append(g)
+        names = []
+        for name, _words in _REQUIRED_FIELDS:
+            box = _field_box(blocks[g], name)
+            if box is not None and not (box.value or "").strip():
+                names.append(name)
+        if names:
+            missing[g] = names
     return missing
+
+
+def _shipments_without_address(ctx, count: int) -> list[int]:
+    """Indexes of shipment blocks whose delivery-address box is empty."""
+    return [g for g, names in _missing_shipment_fields(ctx, count).items() if "deliveryAddress" in names]
+
+
+_SET_VALUE_JS = (
+    "this.value = arguments[0];"
+    "this.dispatchEvent(new Event('input', {bubbles: true}));"
+    "this.dispatchEvent(new Event('change', {bubbles: true}));"
+)
+
+
+def _party_last_used_address(ctx) -> str:
+    """The "Last Used Address" the form shows for the selected party ('' when it has none)."""
+    try:
+        return str(
+            ctx.run_js("var e = document.getElementById('lastAddress'); return e ? (e.value || '') : '';")
+            or ""
+        ).strip()
+    except Exception:
+        return ""
+
+
+def _fill_missing_from_form(
+    ctx, missing: dict[int, list[str]], gt_orders: list[dict[str, Any]], labels: list[str]
+) -> list[str]:
+    """Get what the order files lack from the form itself, never from a guess.
+
+    1. the party's "Last Used Address" (the form shows it once the party is chosen) goes into
+       an empty delivery address;
+    2. a Vinculum customer code (from the order, or already typed) makes the form look up the
+       customer's ship-to address and phone: wait for them to appear.
+    Returns notes for the human; what is still empty afterwards is reported by the caller.
+    """
+    notes: list[str] = []
+    last = _party_last_used_address(ctx)
+    blocks = _blocks(ctx)
+    for g, names in missing.items():
+        if "deliveryAddress" in names and last and g < len(blocks):
+            box = _field_box(blocks[g], "deliveryAddress")
+            if box is not None:
+                box.run_js(_SET_VALUE_JS, last)
+                notes.append(
+                    f"[{labels[g]}] no delivery address in the files: used the party's last used "
+                    f"address from the form ({' '.join(last.split())[:70]}). Check it in the preview."
+                )
+    still = _missing_shipment_fields(ctx, len(gt_orders))
+    for g, names in still.items():
+        if g >= len(blocks):
+            continue
+        block = blocks[g]
+        code_box = block.ele('css:input[data-field="customerCode"]', timeout=0.3) or block.ele(
+            'css:input[placeholder^="e.g."]', timeout=0.3
+        )
+        if code_box is None:
+            continue
+        code = (code_box.value or "").strip() or str(gt_orders[g].get("customer_code") or "").strip()
+        if not code:
+            continue
+        if not (code_box.value or "").strip():
+            code_box.click()
+            code_box.input(code, clear=True)
+        code_box.run_js(
+            "this.dispatchEvent(new Event('change', {bubbles: true}));"
+            "if (typeof vcLookupForInput === 'function') { vcLookupForInput(this); }"
+        )
+        filled = _wait_for(lambda: g not in _missing_shipment_fields(ctx, len(gt_orders)), 15, 0.5)
+        got = [_FIELD_WORDS[n] for n in names if n not in _missing_shipment_fields(ctx, len(gt_orders)).get(g, [])]
+        if got:
+            notes.append(
+                f"[{labels[g]}] {', '.join(got)} filled by the form from customer code {code}"
+                f"{'' if filled else ' (others still missing)'}. Check it in the preview."
+            )
+    return notes
+
+
+def _describe_missing(missing: dict[int, list[str]], labels: list[str]) -> str:
+    return "; ".join(
+        f"{labels[g]}: {', '.join(_FIELD_WORDS.get(n, n) for n in names)}" for g, names in missing.items()
+    )
 
 
 def _verify_quantities(ctx, expected: list[list[str]]) -> list[str]:
@@ -709,7 +1119,18 @@ def _fill_in_tab(tab, json_path: Path, submit: bool) -> FillResult:
     ctx = None
     filled = 0
     is_open = False
+    fill_notes: list[str] = []
+    price_problems: list[str] = []
+    above_csp: list[str] = []
+    no_csp: list[str] = []
+    free_items: list[str] = []
+    unusual: list[str] = []
+    reconciliation = payload.get("reconciliation") or {}
     try:
+        try:  # Chrome slows the scripts of a background tab: fill the tab in the foreground
+            tab.set.activate()
+        except Exception:
+            pass
         ctx = _wait_for_form(tab)
         labels = [_gt_label(g, n) for n, g in enumerate(gt_orders, start=1)]
         print(f"Filling form for {payload.get('customer')} ({', '.join(labels)})")
@@ -723,6 +1144,15 @@ def _fill_in_tab(tab, json_path: Path, submit: bool) -> FillResult:
                 card = _ensure_sku_card(ctx, g, k)
                 for warning in _fill_sku(card, line):
                     print(f"  [{labels[g]}] WARNING {warning}")
+                    if warning.startswith(ABOVE_CSP):
+                        above_csp.append(f"[{labels[g]}] {warning[len(ABOVE_CSP):].strip()}")
+                    elif warning.startswith(NO_CSP):
+                        no_csp.append(f"[{labels[g]}] {warning[len(NO_CSP):].strip()}")
+                    elif warning.startswith(FREE_ITEM):
+                        free_items.append(f"[{labels[g]}] {warning[len(FREE_ITEM):].strip()}")
+                    elif warning.startswith(UNUSUAL_DISCOUNT):
+                        unusual.append(f"[{labels[g]}] {warning[len(UNUSUAL_DISCOUNT):].strip()}")
+                _repair_price(card, line, no_csp)  # a final pass below decides what is still wrong
                 expected_qty[g].append(_num_text(line.get("Quantity")))
                 filled += 1
                 print(f"  [{labels[g]}] {line['SKU']} x {_num_text(line['Quantity'])}")
@@ -733,27 +1163,100 @@ def _fill_in_tab(tab, json_path: Path, submit: bool) -> FillResult:
         for g, gt in enumerate(gt_orders):
             for note in _fill_shipment(_blocks(ctx)[g], gt):
                 print(f"  [{labels[g]}] note: {note}")
+                if not note.startswith("no delivery address"):  # the address fallback reports that
+                    fill_notes.append(f"[{labels[g]}] {note}")
 
         problems = _verify_quantities(ctx, expected_qty)
         for problem in problems:
             print(f"  WARNING qty mismatch -> {problem}")
+        time.sleep(1.5)  # let late price lookups of the form finish before the final read-back
+        price_problems = _final_price_pass(ctx, gt_orders, labels, no_csp)
 
-        # The form refuses to preview a shipment without a delivery address, and the
-        # script must never invent one. Stop here, leave the tab filled for a human.
-        no_address = _shipments_without_address(ctx, len(gt_orders))
-        if submit and no_address:
-            names = ", ".join(labels[g] for g in no_address)
-            print(f"  Delivery address is missing for: {names}. Not clicking Preview.")
+        # The form refuses to preview a shipment without a delivery address, contact person
+        # or contact number, and the script must never invent them. What the order files lack
+        # is first taken from the form itself (the party's last used address, the ship-to of a
+        # known Vinculum customer code); only if that gives nothing the tab is left filled
+        # for a human.
+        if above_csp:
+            fill_notes.append(
+                f"{len(above_csp)} line(s) are priced ABOVE the form's CSP, so the form shows a "
+                "negative discount to reproduce the order's price: " + "; ".join(above_csp[:6])
+                + (f"; and {len(above_csp) - 6} more" if len(above_csp) > 6 else "")
+            )
+        if free_items:
+            fill_notes.append(
+                f"{len(free_items)} line(s) are free or token-price items: "
+                + "; ".join(free_items[:6])
+                + (f"; and {len(free_items) - 6} more" if len(free_items) > 6 else "")
+            )
+        if unusual:
+            fill_notes.append(
+                f"{len(unusual)} line(s) carry a discount above {_num_text(HIGH_DISCOUNT_PERCENT)}%: "
+                + "; ".join(unusual[:6])
+                + (f"; and {len(unusual) - 6} more" if len(unusual) > 6 else "")
+            )
+        if no_csp:
+            fill_notes.append(
+                f"{len(no_csp)} line(s) have a flat price or no CSP in the form, so the order's price "
+                "was typed into the CSP box: " + "; ".join(no_csp[:6])
+                + (f"; and {len(no_csp) - 6} more" if len(no_csp) > 6 else "")
+            )
+        if submit and price_problems:
+            shown = "; ".join(price_problems[:4]) + (
+                f"; and {len(price_problems) - 4} more" if len(price_problems) > 4 else ""
+            )
+            print("  Price differs from the order: not clicking Preview.")
             return FillResult(
                 str(json_path),
                 False,
                 filled,
                 error=(
-                    f"Delivery address is missing for {names}: neither the order files nor the "
-                    "form (party default) provide one. The tab is left filled in Chrome - type "
-                    "the address and press Submit Order (Preview) yourself."
+                    "The form does not price these lines as the order does, so no preview was "
+                    f"opened: {shown}. The tab is left filled in Chrome: correct the price there "
+                    "(or the CSP in the form) and press Submit Order (Preview) yourself."
+                ),
+                category="price_mismatch",
+                notes=fill_notes,
+            )
+
+        missing = _missing_shipment_fields(ctx, len(gt_orders)) if submit else {}
+        pending_sentence = str(reconciliation.get("address_pending") or "")
+        if pending_sentence and any("deliveryAddress" in names for names in missing.values()):
+            # the email says the address will be sent later: the party's old address is no answer
+            print(f"  The email says the delivery address is still to come: \"{pending_sentence}\"")
+            return FillResult(
+                str(json_path),
+                False,
+                filled,
+                error=(
+                    f"The email says the delivery address will be sent later (\"{pending_sentence}\"), "
+                    "so none was filled in. The tab is left filled in Chrome: type the address "
+                    "when you have it and press Submit Order (Preview) yourself."
                 ),
                 category="missing_information",
+                notes=fill_notes,
+            )
+        if missing:
+            print(f"  Missing in the files: {_describe_missing(missing, labels)}. Looking in the form...")
+            for note in _fill_missing_from_form(ctx, missing, gt_orders, labels):
+                print(f"  {note}")
+                fill_notes.append(note)
+            missing = _missing_shipment_fields(ctx, len(gt_orders))
+        if submit and missing:
+            what = _describe_missing(missing, labels)
+            print(f"  Still missing: {what}. Not clicking Preview.")
+            return FillResult(
+                str(json_path),
+                False,
+                filled,
+                error=(
+                    f"Missing for the form ({what}): neither the order files nor the form "
+                    "(the party's last used address / Vinculum customer code) provide it. The "
+                    "tab is left filled in Chrome - type it and press Submit Order (Preview) "
+                    "yourself."
+                ),
+                category="missing_information",
+                notes=fill_notes,
             )
 
         error = None
@@ -809,7 +1312,10 @@ def _fill_in_tab(tab, json_path: Path, submit: bool) -> FillResult:
                 error = "The form did not open the preview. Form said: " + (
                     " | ".join(" ".join(m.split()) for m in messages) or "(no message)"
                 )
-        return FillResult(str(json_path), submit and is_open, filled, preview_open=is_open, error=error)
+        return FillResult(
+            str(json_path), submit and is_open, filled, preview_open=is_open, error=error,
+            notes=fill_notes,
+        )
     except Exception as exc:
         if ctx is not None:
             _dump_debug(ctx, Path(json_path).stem[:60])

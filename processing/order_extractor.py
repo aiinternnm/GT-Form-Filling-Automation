@@ -126,6 +126,13 @@ HEADER_SYNONYMS: dict[str, str] = {
     "dealerprice": "unit_price",
     "sellingprice": "unit_price",
     "landedprice": "unit_price",
+    "distlanding": "unit_price",
+    "distlandingprice": "unit_price",
+    "distributorlanding": "unit_price",
+    "distributorlandingprice": "unit_price",
+    "landing": "unit_price",
+    "invvalue": "value",
+    "invoicevalue": "value",
     "billingrate": "unit_price",
     "perunitbillingprices": "unit_price",
     "perunitbillingprice": "unit_price",
@@ -198,10 +205,19 @@ def analyse_table(table: ExtractedTable) -> TableAnalysis | None:
             (i for i, row in enumerate(data_rows[:8]) if _is_usable_mapping(map_headers(row))),
             None,
         )
+        merged: list[str] | None = None
+        first_header_row = header_index
+        if header_index is None:
+            # a header split over two rows: "Model | Dist. Landing | Globus" above "Qty | Inv Value"
+            for i in range(min(len(data_rows), 8) - 1):
+                candidate = _merge_header_rows(data_rows[i], data_rows[i + 1])
+                if _is_usable_mapping(map_headers(candidate)):
+                    merged, first_header_row, header_index = candidate, i, i + 1
+                    break
         if header_index is None:
             return None
-        above = data_rows[:header_index]
-        headers = data_rows[header_index]
+        above = data_rows[:first_header_row]
+        headers = merged if merged is not None else data_rows[header_index]
         data_rows = data_rows[header_index + 1 :]
         stated_quantity = _lone_number(above, map_headers(headers))
 
@@ -253,6 +269,18 @@ def analyse_table(table: ExtractedTable) -> TableAnalysis | None:
         if abs(found - analysis.total_quantity) < 1e-9 and found > 0:
             analysis.inferred = False
     return analysis
+
+
+def _merge_header_rows(upper: list[str], lower: list[str]) -> list[str]:
+    """One header from two rows: per column the lower cell when it is a known column name
+    ("Qty", "Inv Value" under a store name), else the upper cell."""
+    width = max(len(upper), len(lower))
+    merged: list[str] = []
+    for col in range(width):
+        top = normalize_whitespace(upper[col]) if col < len(upper) else ""
+        low = normalize_whitespace(lower[col]) if col < len(lower) else ""
+        merged.append(low if low and header_key(low) in HEADER_SYNONYMS else (top or low))
+    return merged
 
 
 def _lone_number(rows: list[list[str]], mapping: dict[str, int]) -> float | None:
@@ -1007,6 +1035,13 @@ class OrderExtractor:
         )
 
 
+_FREE_WORD = re.compile(
+    r"^\W*(?:free(?: of (?:cost|charge))?|f\.?o\.?c\.?|complimentary|gratis|no charge|nil)\W*$",
+    re.IGNORECASE,
+)
+_FREE_REMARK = re.compile(r"\([^)]*\b(?:free|foc|complimentary)\b[^)]*\)", re.IGNORECASE)
+
+
 def _line_from_row(
     *,
     row: list[str],
@@ -1042,6 +1077,14 @@ def _line_from_row(
     mrp = parse_money(_cell(row, mapping.get("mrp")))
     value = parse_money(_cell(row, mapping.get("value")))
     discount = parse_percent(_cell(row, mapping.get("discount")))
+    if unit_price is None and value is None and csp is None and discount is None:
+        # a free item: the price cell says so ("FOC", "Free"), or the product carries a
+        # "(Free with ...)" remark and no price. An explicit 0 is not the same as an unknown price.
+        price_cells = [_cell(row, mapping.get(name)) for name in ("unit_price", "value")]
+        if any(_FREE_WORD.match(text) for text in price_cells if text) or _FREE_REMARK.search(
+            f"{sku_raw} {description_raw}"
+        ):
+            unit_price = 0.0
     line_status_raw = _cell(row, mapping.get("line_status"))
     gt_number = normalize_gt(_cell(row, mapping.get("gt_number"))) or default_gt
     order_number = _cell(row, mapping.get("order_number")) or None

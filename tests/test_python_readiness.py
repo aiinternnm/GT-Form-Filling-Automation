@@ -494,7 +494,7 @@ def test_circuit_breaker_stops_calling_gemini_after_repeated_failures(monkeypatc
 
 
 def test_missing_api_key_does_not_trip_the_breaker(monkeypatch):
-    monkeypatch.setattr(gemini_extractor, "api_key", lambda: None)
+    monkeypatch.setattr(gemini_extractor, "api_key_slots", lambda: [])
     gemini_extractor.reset_circuit()
     for _ in range(gemini_extractor.FAILURE_LIMIT + 1):
         with pytest.raises(gemini_extractor.GeminiUnavailable, match="not set"):
@@ -552,9 +552,128 @@ class _Ctx:
         return self._blocks if selector == "css:.shipment-block" else []
 
 
-def test_shipment_without_address_is_detected():
-    ctx = _Ctx([_Block([_Box("")]), _Block([_Box("12 Main Road")]), _Block([])])
-    assert form_filler._shipments_without_address(ctx, 3) == [0]  # no text area at all = not blocked
+class _Field:
+    """A form input: value, readonly, and js that behaves like the real page."""
+
+    def __init__(self, value="", readonly=False, on_lookup=None):
+        self.value, self._readonly, self.on_lookup = value, readonly, on_lookup
+        self.typed = None
+
+    def attr(self, name):
+        return "" if name == "readonly" and self._readonly else None
+
+    def click(self):
+        pass
+
+    def input(self, text, clear=False):
+        self.typed = self.value = text
+
+    def run_js(self, script, *args):
+        if "vcLookupForInput" in script and self.on_lookup:
+            self.on_lookup()  # the form fills the ship-to from the customer code
+        elif args:
+            self.value = args[0]
+
+
+class _FormBlock:
+    def __init__(self, address="", contact="Ravi", number="9876543210", code=None, on_code=None):
+        self.fields = {"deliveryAddress": _Field(address), "contact": _Field(contact, True),
+                       "number": _Field(number, True)}
+        self.code = _Field(code or "", on_lookup=(lambda: on_code(self)) if on_code else None)
+
+    def ele(self, selector, timeout=0):
+        if selector.startswith("css:[data-field="):
+            return self.fields.get(selector.split('"')[1])
+        if "customerCode" in selector or "placeholder" in selector:
+            return self.code
+        return None
+
+
+class _FormCtx:
+    def __init__(self, blocks, last_address=""):
+        self._blocks, self.last_address = blocks, last_address
+
+    def eles(self, selector, timeout=0):
+        return self._blocks if selector == "css:.shipment-block" else []
+
+    def run_js(self, script, *args):
+        return self.last_address if "lastAddress" in script else None
+
+
+def test_missing_fields_are_read_from_the_real_inputs_not_the_last_used_address_box():
+    # the party's read-only "Last Used Address" box has text, the delivery address is empty:
+    # the old check counted any text area, so the form refused the preview ("deliveryAddress is missing")
+    ctx = _FormCtx([_FormBlock(), _FormBlock(address="12 Main Road"), _FormBlock(contact="", number="")],
+                   last_address="Old party address")
+    assert form_filler._missing_shipment_fields(ctx, 3) == {
+        0: ["deliveryAddress"], 2: ["deliveryAddress", "contact", "number"],
+    }
+    assert form_filler._shipments_without_address(ctx, 3) == [0, 2]
+    assert form_filler._missing_shipment_fields(_FormCtx([_Block([])]), 1) == {}  # no boxes: not blocked
+
+
+LABELS = ["new order 1", "new order 2", "new order 3"]
+
+
+def test_missing_address_is_taken_from_the_party_s_last_used_address():
+    ctx = _FormCtx([_FormBlock(), _FormBlock(address="12 Main Road"), _FormBlock()], last_address="Shop 4, Mall Road, Chennai 600017")
+    missing = form_filler._missing_shipment_fields(ctx, 3)
+    notes = form_filler._fill_missing_from_form(ctx, missing, [{}, {}, {}], LABELS)
+    blocks = ctx._blocks
+    assert blocks[0].fields["deliveryAddress"].value == "Shop 4, Mall Road, Chennai 600017"
+    assert blocks[1].fields["deliveryAddress"].value == "12 Main Road"  # an order address is never replaced
+    assert blocks[2].fields["deliveryAddress"].value == "Shop 4, Mall Road, Chennai 600017"
+    assert len(notes) == 2 and "last used address" in notes[0] and "Check it in the preview" in notes[0]
+    assert form_filler._missing_shipment_fields(ctx, 3) == {}
+
+
+def test_missing_address_and_phone_come_from_the_vinculum_customer_code():
+    def lookup(block):  # what vcApply_ does: ship-to and phone from the customer record
+        block.fields["deliveryAddress"].value = "Vinculum ship-to, Hyderabad 500060"
+        block.fields["number"].value = "9885155503"
+
+    block = _FormBlock(number="", on_code=lookup)
+    ctx = _FormCtx([block], last_address="")
+    missing = form_filler._missing_shipment_fields(ctx, 1)
+    assert missing == {0: ["deliveryAddress", "number"]}
+    notes = form_filler._fill_missing_from_form(ctx, missing, [{"customer_code": "1000558"}], LABELS)
+    assert block.code.typed == "1000558"  # the code from the order was typed into the box
+    assert form_filler._missing_shipment_fields(ctx, 1) == {}
+    assert "1000558" in notes[0] and "delivery address" in notes[0]
+
+
+def test_nothing_is_invented_when_the_form_has_nothing_either():
+    ctx = _FormCtx([_FormBlock(contact="")], last_address="")
+    missing = form_filler._missing_shipment_fields(ctx, 1)
+    assert form_filler._fill_missing_from_form(ctx, missing, [{}], LABELS) == []  # no code, no last address
+    still = form_filler._missing_shipment_fields(ctx, 1)
+    assert still == {0: ["deliveryAddress", "contact"]}
+    assert form_filler._describe_missing(still, LABELS) == "new order 1: delivery address, contact person"
+
+
+class _Item:
+    def __init__(self, text):
+        self.text = text
+
+
+class _Dropdown:
+    def __init__(self, *texts):
+        self.items = [_Item(t) for t in texts]
+
+    def eles(self, css, timeout=0):
+        return self.items
+
+
+def test_sku_picker_takes_the_exact_code_not_a_longer_set_code():
+    single, pair = "NMH2409346HS", "NMH2409346HSM"
+    for texts in ([pair, single], [f"{pair} - NM_Oslo_Black_Gold_20-26", f"{single} - NM_Oslo_Black_Gold_20"]):
+        menu = _Dropdown(*texts)
+        assert form_filler._pick_sku(menu, "css:x", single, timeout=0.2).text.startswith(single + " ") or \
+            form_filler._pick_sku(menu, "css:x", single, timeout=0.2).text == single
+    menu = _Dropdown(f"{pair} - set", f"{single} - bag")
+    assert form_filler._pick_sku(menu, "css:x", single, nth=1, timeout=0.2).text.startswith(pair)  # a retry tries the next
+    assert form_filler._pick_sku(_Dropdown("x NMH11 y"), "css:x", "NMH11", timeout=0.2).text == "x NMH11 y"  # last resort
+    assert form_filler._pick_sku(_Dropdown("OTHER"), "css:x", single, timeout=0.2) is None
 
 
 def test_customer_code_is_entered_only_into_an_empty_editable_box():

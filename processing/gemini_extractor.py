@@ -11,7 +11,13 @@ Everything Gemini lives in the `gemini/` folder:
     gemini/logs/gemini.log all Gemini activity and errors
 
 Configuration (environment variables or gemini/.env):
-    GEMINI_API_KEY   required (GOOGLE_API_KEY is also accepted)
+    GEMINI_API_KEY   required: one key, or several to rotate when a key's quota is reached:
+                     GEMINI_API_KEY_1, GEMINI_API_KEY_2, ... or GEMINI_API_KEYS=a,b,c
+                     (GOOGLE_API_KEY is also accepted)
+    GEMINI_KEY_DAILY_LIMIT  optional N: set a key aside after N requests per model per
+                     Pacific day, before the API refuses (0 = off, only a 429 switches key)
+    GEMINI_TIME_BUDGET_SECONDS  most time per file spent on retries/rotation when Gemini is
+                     overloaded, then Python's result is used (default 240, 0 = no limit)
     GEMINI_MODEL     default gemini-3.8-flash
     GEMINI_FALLBACK_MODELS  comma list tried in order when the model is unavailable/overloaded
     GEMINI_EFFORT    low | medium | high   (thinking effort, default medium)
@@ -19,10 +25,12 @@ Configuration (environment variables or gemini/.env):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import mimetypes
 import os
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -47,6 +55,7 @@ logger = logging.getLogger("gt_gemini")
 DEFAULT_MODEL = "gemini-3.8-flash"
 DEFAULT_FALLBACKS = "gemini-3.7-flash,gemini-3.5-flash"
 REQUEST_TIMEOUT_SECONDS = 150  # one stuck model must not block the run
+MIN_ATTEMPT_SECONDS = 45  # no attempt gets a shorter deadline than this
 RETRY_DELAYS = (5, 20)  # seconds between attempts on transient errors (429/500/503)
 DEFAULT_EFFORT = "medium"
 # Thinking-token budgets for models that take a budget (Gemini 2.5 family).
@@ -97,6 +106,14 @@ class GLine(BaseModel):
 
 class GGT(BaseModel):
     gt_number: str
+    customer: str | None = Field(
+        default=None,
+        description=(
+            "Only when this delivery group belongs to a DIFFERENT store/outlet/party than the "
+            "order's customer: that store's name as written in its sheet name or the email, "
+            "e.g. 'Saravana Padi' or 'Saravana T Nagar'. Null otherwise."
+        ),
+    )
     status: str = "Unknown"
     delivery_address: str | None = None
     contact_person: str | None = None
@@ -113,6 +130,13 @@ class GOrder(BaseModel):
     channel: str = "GT"
     gts: list[GGT]
     notes: str | None = Field(default=None, description="Anything ambiguous or contradictory")
+    cancelled: bool = Field(
+        default=False,
+        description=(
+            "true when the emails say this order is cancelled, withdrawn or must not be processed "
+            "(even in a later reply, with the original request quoted below it)"
+        ),
+    )
 
 
 class GResult(BaseModel):
@@ -167,6 +191,16 @@ customer creation requests, GST certificates, cancelled cheques, KYC papers, sit
 transfers (STO), and plain conversations without any ordered items.
 17. If a sheet gives a catalogue name such as "NM_Shibuya_Black_S-3" keep it exactly in sku; do not \
 shorten or reformat it.
+18. A retailer often sends ONE SHEET PER STORE (file names like "Saravana T Nagar PO.xlsx" and \
+"Saravana Padi PO.xlsx"). Every store is a separate customer (party) in the system. Return one \
+order per store, with that store's name in customer exactly as the sheet name / email says (keep \
+the store words: "Saravana T Nagar", not just "Saravana"); or, if you keep one order, give each \
+gts entry its own customer. Never merge the sheets of different stores into one customer.
+19. The file name of a sheet is evidence: when the email body does not name the customer, the \
+sheet's file name does.
+20. CANCELLATION: if the newest message of the thread says the order is cancelled / withdrawn / "treating this order as cancelled" / "do not process", set cancelled=true on that order, give its lines status Rejected and quote the sentence in notes - the quoted original request below it is then history, not an order. (Only a later system record such as "GT Order Created" outranks it.) A message that CHANGES the order (other quantity, colour, price, address) is a revision: use the latest instruction and say so in notes.
+21. A delivery date written as a weekday ("Tuesday", "by Friday") is relative to the date of the message that says it; resolve it to a date (yyyy-mm-dd) and mention the sentence in notes. If the email says the delivery address or contact will be shared later, leave them null and say so in notes.
+22. A line that is free of charge ("FOC", "free", "free with ...", "complimentary", "no charge") gets unit_price 0 and total_price 0 (a stated token price such as 1 stays 1) and a note saying it is free. A price that is simply not stated stays null - never 0.
 Numbers must be plain numbers (no currency symbols or thousands separators)."""
 
 
@@ -192,9 +226,241 @@ def _load_env() -> None:
                     os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
-def api_key() -> str | None:
+def api_key_slots() -> list[tuple[str, str]]:
+    """Every configured API key as (name of the setting, key), in the order they are tried.
+
+    Accepted: GEMINI_API_KEY, GEMINI_API_KEYS (comma list), GEMINI_API_KEY_1, _2, _3 ... and
+    GOOGLE_API_KEY. Duplicates are dropped. The key itself is never logged or printed.
+    """
     _load_env()
-    return os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    slots: list[tuple[str, str]] = []
+
+    def add(name: str, value: str | None) -> None:
+        value = (value or "").strip().strip('"').strip("'")
+        if value and all(value != existing for _, existing in slots):
+            slots.append((name, value))
+
+    add("GEMINI_API_KEY", os.getenv("GEMINI_API_KEY"))
+    for position, part in enumerate((os.getenv("GEMINI_API_KEYS") or "").split(","), start=1):
+        add(f"GEMINI_API_KEYS[{position}]", part)
+    numbered = []
+    for name, value in os.environ.items():
+        match = re.fullmatch(r"GEMINI_API_KEY_(\d+)", name.strip(), re.IGNORECASE)
+        if match:
+            numbered.append((int(match.group(1)), name.strip().upper(), value))
+    for _, name, value in sorted(numbered):
+        add(name, value)
+    add("GOOGLE_API_KEY", os.getenv("GOOGLE_API_KEY"))
+    return slots
+
+
+def api_keys() -> list[str]:
+    return [key for _, key in api_key_slots()]
+
+
+def api_key() -> str | None:
+    """The first configured key (also loads gemini/.env)."""
+    keys = api_keys()
+    return keys[0] if keys else None
+
+
+# --------------------------------------------------------------------------
+# Several API keys: use the next one when a key's quota is reached
+# --------------------------------------------------------------------------
+#
+# Quota is per key and per model. A key that answers "429 RESOURCE_EXHAUSTED" is skipped for
+# that model until the time the API names (retryDelay), also by later runs: the state is kept
+# in gemini/key_state.json (key fingerprints only, never the keys). With
+# GEMINI_KEY_DAILY_LIMIT=N a key is also set aside once it has answered N requests for a model
+# on the current (Pacific) day, so the next key takes over before the limit is hit. 0 = off.
+
+_state_lock = threading.Lock()
+_dead_keys: set[str] = set()  # keys the API rejected (invalid / revoked) during this process
+_warned: set[str] = set()  # keys already reported on the console in this process
+# A key the API rejected (expired, invalid, revoked, suspended, leaked) is not used by later
+# runs for this long; then it gets one more chance (it may have been renewed). Putting a
+# different key in .env makes it count as a new key at once.
+DEAD_KEY_RECHECK_SECONDS = float(os.getenv("GEMINI_DEAD_KEY_RECHECK_HOURS", "6") or 6) * 3600
+
+
+def _state_path() -> Path:
+    return Path(os.getenv("GT_GEMINI_KEY_STATE") or (GEMINI_DIR / "key_state.json"))
+
+
+def _key_id(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:10]
+
+
+def _pacific_day(now: float | None = None) -> str:
+    """Date on the Pacific clock: the free-tier daily quota resets at midnight there."""
+    stamp = time.time() if now is None else now
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.fromtimestamp(stamp, ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+    except Exception:  # no tz database on this machine: Pacific standard time is UTC-8
+        return datetime.fromtimestamp(stamp - 8 * 3600, timezone.utc).strftime("%Y-%m-%d")
+
+
+def _load_state() -> dict[str, Any]:
+    try:
+        data = json.loads(_state_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(state: dict[str, Any]) -> None:
+    try:
+        path = _state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(state, indent=1), encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError as exc:  # the cache is optional: Gemini must work without it
+        logger.warning("Could not save the API key state: %s", exc)
+
+
+def reset_key_state() -> None:
+    """Forget which keys are exhausted (tests; or after changing the keys)."""
+    with _state_lock:
+        _dead_keys.clear()
+        _warned.clear()
+        try:
+            _state_path().unlink()
+        except OSError:
+            pass
+
+
+def _clock() -> float:
+    return time.monotonic()
+
+
+def time_budget_seconds() -> float:
+    """Most time one file may spend on Gemini retries/rotation (0 = no limit). Never cuts a call
+    that is already running; it only stops starting new attempts."""
+    try:
+        return max(0.0, float(os.getenv("GEMINI_TIME_BUDGET_SECONDS", "240") or 0))
+    except ValueError:
+        return 240.0
+
+
+def key_daily_limit() -> int:
+    try:
+        return max(0, int(os.getenv("GEMINI_KEY_DAILY_LIMIT", "0") or 0))
+    except ValueError:
+        return 0
+
+
+# A model that is overloaded (503/504) is overloaded for every key: Google's capacity, not a key's
+# quota. It is remembered for a few minutes, in the state file, so the next file (and a run started
+# a minute later) does not sit through the same stuck calls again.
+OVERLOAD_COOLDOWN_SECONDS = 300
+QUICK_FAILURE_SECONDS = 20  # an error this fast is worth one more try; a deadline error is not
+NON_FINAL_ATTEMPT_SECONDS = 100  # longest wait on a better model before the weaker one gets a go
+
+
+def _model_overloaded(model: str) -> bool:
+    with _state_lock:
+        entry = _load_state().get(f"overload|{model}")
+    return bool(entry) and float(entry.get("until", 0)) > time.time()
+
+
+def _mark_overloaded(model: str) -> None:
+    with _state_lock:
+        state = _load_state()
+        state[f"overload|{model}"] = {"until": time.time() + OVERLOAD_COOLDOWN_SECONDS}
+        _save_state(state)
+
+
+def reset_overload() -> None:
+    with _state_lock:
+        state = _load_state()
+        for name in [name for name in state if name.startswith("overload|")]:
+            del state[name]
+        if state:
+            _save_state(state)
+
+
+def _slot_blocked(key: str, model: str) -> str | None:
+    """Why this key must not be used for this model right now, or None when it may."""
+    key_id = _key_id(key)
+    if key_id in _dead_keys:
+        return "the API rejected this key (expired / invalid)"
+    now = time.time()
+    with _state_lock:
+        state = _load_state()
+    dead = state.get(f"dead|{key_id}")
+    if dead and float(dead.get("until", 0)) > now:
+        _dead_keys.add(key_id)
+        return "the API rejected this key earlier (expired / invalid)"
+    entry = state.get(f"{key_id}|{model}")
+    if not entry:
+        return None
+    if float(entry.get("until", 0)) > now:
+        minutes = int((float(entry["until"]) - now) / 60) + 1
+        return f"quota exhausted (retry in about {minutes} min)"
+    limit = key_daily_limit()
+    if limit and entry.get("day") == _pacific_day() and int(entry.get("count", 0)) >= limit:
+        return f"daily limit of {limit} requests reached"
+    return None
+
+
+def _retry_seconds(text: str) -> float:
+    """How long the API says to wait ('retryDelay': '8436s' / 'retry in 1h19m3.7s'); else 15 min."""
+    match = re.search(r"retryDelay['\"]?\s*:\s*['\"]?([\d.]+)s", text)
+    if match:
+        return float(match.group(1))
+    match = re.search(r"retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", text)
+    if match and any(match.groups()):
+        hours, minutes, seconds = (float(part or 0) for part in match.groups())
+        return hours * 3600 + minutes * 60 + seconds
+    return 15 * 60.0
+
+
+def _mark_dead(key: str, slot_name: str, reason: str) -> None:
+    """The API rejected this key: skip it now and in later runs (until the recheck time)."""
+    key_id = _key_id(key)
+    _dead_keys.add(key_id)
+    with _state_lock:
+        state = _load_state()
+        state[f"dead|{key_id}"] = {
+            "until": time.time() + DEAD_KEY_RECHECK_SECONDS,
+            "setting": slot_name,
+            "reason": reason[:120],
+        }
+        _save_state(state)
+    if key_id not in _warned:
+        _warned.add(key_id)
+        message = (
+            f"WARNING: {slot_name} was rejected by Google ({reason[:80]}); the next API key is "
+            "used instead. Replace it in gemini/.env."
+        )
+        logger.error(message)
+        print(message, flush=True)
+
+
+def _mark_exhausted(key: str, model: str, seconds: float) -> None:
+    until = time.time() + min(max(seconds, 20.0), 24 * 3600.0) + 30
+    with _state_lock:
+        state = _load_state()
+        entry = state.setdefault(f"{_key_id(key)}|{model}", {})
+        entry["until"] = until
+        _save_state(state)
+
+
+def _count_request(key: str, model: str) -> None:
+    """One answered request for the daily-limit guard (a no-op while the limit is off)."""
+    if not key_daily_limit():
+        return
+    today = _pacific_day()
+    with _state_lock:
+        state = _load_state()
+        entry = state.setdefault(f"{_key_id(key)}|{model}", {})
+        if entry.get("day") != today:
+            entry["day"], entry["count"] = today, 0
+        entry["count"] = int(entry.get("count", 0)) + 1
+        _save_state(state)
 
 
 def _table_text(rows: list[list[str]]) -> str:
@@ -300,10 +566,11 @@ def call_gemini(
     run_id: str = "run",
     raw_dir: Path | None = GEMINI_RAW_DIR,
 ) -> GResult:
-    key = api_key()
-    if not key:
+    slots = api_key_slots()
+    if not slots:
         raise GeminiUnavailable(
-            "GEMINI_API_KEY is not set (put it in gemini/.env or the environment)."
+            "GEMINI_API_KEY (or GEMINI_API_KEY_1, GEMINI_API_KEY_2 ...) is not set "
+            "(put it in gemini/.env or the environment)."
         )
     try:
         from google import genai
@@ -317,49 +584,145 @@ def call_gemini(
         for name in os.getenv("GEMINI_FALLBACK_MODELS", DEFAULT_FALLBACKS).split(",")
         if name.strip()
     ]
-    client = genai.Client(
-        api_key=key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_SECONDS * 1000)
-    )
+    http_options = types.HttpOptions(timeout=REQUEST_TIMEOUT_SECONDS * 1000)
+    clients: dict[str, Any] = {}
+    secrets = [key for _, key in slots]
+
+    def scrub(text: str) -> str:  # a key must never reach a log or an error message
+        for secret in secrets:
+            text = text.replace(secret, "***")
+        return text
+
     contents = [PROMPT, *build_contents(documents, types)]
 
     response = None
     model = models[0]
+    used_slot = ""
     last_error = "no model attempted"
+    skipped: list[str] = []
+    started = _clock()
+    budget = time_budget_seconds()
+    out_of_time = False
+    final_model = models[-1]
+    # The best model first, on every key, before falling back to a weaker model: a key whose
+    # quota is reached (now or in an earlier run) is passed over for the next key. Overload
+    # belongs to the model: once two keys met it, the model is skipped. The weakest model is
+    # always tried (a little past the budget) so a busy day still gives Gemini a chance.
     for model in models:
-        for attempt in range(len(RETRY_DELAYS) + 1):
-            logger.info(
-                "Calling Gemini model=%s effort=%s documents=%s run=%s attempt=%s",
-                model, effort, len(documents), run_id, attempt + 1,
-            )
-            try:
-                response = client.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=GResult,
-                        temperature=0,
-                        thinking_config=_thinking_config(types, model, effort),
-                    ),
-                )
+        is_final = model == final_model
+        if is_final and budget:
+            # the weakest model gets its own allowance, counted from when it starts
+            limit = (_clock() - started) + REQUEST_TIMEOUT_SECONDS
+        else:
+            limit = budget
+        if _model_overloaded(model) and not is_final:
+            skipped.append(f"{model}: overloaded a moment ago, skipped")
+            continue
+        overloaded_keys = 0  # keys that already met this model's overload
+        for slot_name, key in slots:
+            if limit and _clock() - started > limit:
+                out_of_time = True  # an outage must not hold the whole run up: Python's result is used
                 break
-            except Exception as exc:
-                last_error = f"{model}: {exc}"
-                text = str(exc)
-                # A quota error will not clear in a few seconds: do not wait, go to the
-                # next model straight away. Overload (500/503/504) is worth a retry.
-                quota = "RESOURCE_EXHAUSTED" in text or "exceeded your current quota" in text.lower()
-                transient = not quota and any(code in text[:40] for code in ("429", "500", "503", "504"))
-                logger.error("Gemini call failed (%s)", last_error[:300])
-                if transient and attempt < len(RETRY_DELAYS):
-                    time.sleep(RETRY_DELAYS[attempt])
-                    continue
-                break  # not transient, quota, or retries used up -> next model
-        if response is not None:
+            if overloaded_keys >= 2 and not is_final:
+                _mark_overloaded(model)
+                skipped.append(f"{model}: overloaded on {overloaded_keys} keys, skipped")
+                break
+            blocked = _slot_blocked(key, model)
+            if blocked:
+                skipped.append(f"{model} / {slot_name}: {blocked}")
+                continue
+            if key not in clients:
+                clients[key] = genai.Client(api_key=key, http_options=http_options)
+            outcome = ""
+            for attempt in range(len(RETRY_DELAYS) + 1):
+                logger.info(
+                    "Calling Gemini model=%s key=%s effort=%s documents=%s run=%s attempt=%s",
+                    model, slot_name, effort, len(documents), run_id, attempt + 1,
+                )
+                # a call must not run past the file's budget (a stuck model burns its whole deadline)
+                remaining = (limit - (_clock() - started)) if limit else REQUEST_TIMEOUT_SECONDS
+                timeout_s = REQUEST_TIMEOUT_SECONDS if is_final else max(
+                    MIN_ATTEMPT_SECONDS, min(NON_FINAL_ATTEMPT_SECONDS, remaining)
+                )
+                attempt_started = _clock()
+                try:
+                    response = clients[key].models.generate_content(
+                        model=model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema=GResult,
+                            temperature=0,
+                            thinking_config=_thinking_config(types, model, effort),
+                            http_options=types.HttpOptions(timeout=int(timeout_s * 1000)),
+                        ),
+                    )
+                    break
+                except Exception as exc:
+                    text = scrub(str(exc))
+                    last_error = f"{model} ({slot_name}): {text}"
+                    # A quota error will not clear in a few seconds: do not wait, switch to
+                    # the next key at once. Overload (500/503/504) is worth a retry.
+                    quota = "RESOURCE_EXHAUSTED" in text or "exceeded your current quota" in text.lower()
+                    lowered = text.lower()
+                    rejected = (
+                        "API_KEY_INVALID" in text
+                        or "PERMISSION_DENIED" in text
+                        or "UNAUTHENTICATED" in text
+                        or text[:3] in ("401", "403")
+                        or any(
+                            phrase in lowered
+                            for phrase in (
+                                "api key not valid", "api key expired", "api key was reported as leaked",
+                                "has been suspended", "api key is invalid", "invalid api key",
+                                "expired api key",
+                            )
+                        )
+                    )
+                    transient = not quota and not rejected and any(
+                        code in text[:40] for code in ("429", "500", "503", "504")
+                    )
+                    quick = _clock() - attempt_started < QUICK_FAILURE_SECONDS
+                    logger.error("Gemini call failed (%s)", last_error[:300])
+                    if quota:
+                        _mark_exhausted(key, model, _retry_seconds(text))
+                        outcome = "quota"
+                    elif rejected:
+                        _mark_dead(key, slot_name, text[:80])
+                        outcome = "rejected"
+                    elif (
+                        transient
+                        and quick  # a failure that took its whole deadline will not clear in 5 s
+                        and attempt < len(RETRY_DELAYS)
+                        and overloaded_keys == 0
+                        and not (limit and _clock() - started > limit)
+                    ):
+                        time.sleep(RETRY_DELAYS[attempt])
+                        continue
+                    else:
+                        outcome = "transient" if transient else "error"
+                    break
+            if response is not None:
+                used_slot = slot_name
+                _count_request(key, model)
+                break
+            if outcome == "transient":
+                # overload is a property of the model: the next key gets ONE try (no waiting
+                # again); a second overloaded key skips the model
+                overloaded_keys += 1
+            elif outcome == "error":
+                break  # the request itself is bad: another key will not help
+        if response is not None or (out_of_time and is_final):
             break
     if response is None:
-        raise GeminiUnavailable(f"All Gemini models failed. Last error: {last_error}")
-    logger.info("Gemini answered using model %s", model)
+        if out_of_time:
+            last_error = f"time budget of {budget:.0f} s used up; {last_error}"
+        if skipped and last_error == "no model attempted":
+            last_error = "every API key is unusable (out of quota or rejected): " + "; ".join(skipped[:6])
+        raise GeminiUnavailable(
+            f"All Gemini models failed ({len(slots)} API key(s) tried). Last error: {last_error}"
+        )
+    logger.info("Gemini answered using model %s (key %s)", model, used_slot)
 
     _save_raw_response(raw_dir, run_id, model, effort, documents, response)
     parsed = getattr(response, "parsed", None)
@@ -386,6 +749,7 @@ def to_reconciled_orders(
     orders: list[ReconciledOrder] = []
     for g_order in result.orders:
         gt_orders: list[GTOrder] = []
+        gt_customers: list[str] = []  # the party of each entry of gt_orders
         for gt in sorted(g_order.gts, key=lambda item: item.gt_number):
             lines = []
             for line in gt.lines:
@@ -424,30 +788,47 @@ def to_reconciled_orders(
                     source_references=["gemini"],
                 )
             )
+            gt_customers.append((gt.customer or "").strip() or g_order.customer.strip())
         if not gt_orders:
             continue
-        statuses = [gt.status for gt in gt_orders]
-        order_status = _overall_status(statuses)
-        order_id = stable_hash(
-            f"{normalize_key(g_order.customer)}|{','.join(gt.gt_number for gt in gt_orders)}"
-        )[:10]
-        orders.append(
-            ReconciledOrder(
-                order_id=order_id,
-                customer=g_order.customer.strip(),
-                channel=g_order.channel or "GT",
-                currency=currency,
-                snapshots=[],
-                final_snapshots=[],
-                gt_orders=gt_orders,
-                total_quantity=round(sum(gt.total_quantity for gt in gt_orders), 4),
-                total_order_value=round_money(sum(gt.total_price for gt in gt_orders)) or 0.0,
-                order_status=order_status,
-                reconciliation={"extractor": "gemini", "notes": g_order.notes},
-                source_files=source_files,
-                notes=[g_order.notes] if g_order.notes else [],
+        # Delivery groups that Gemini assigned to different customers (one sheet per store)
+        # become separate orders: every store is its own party in the form.
+        grouped: dict[str, list[GTOrder]] = {}
+        for customer, gt_order in zip(gt_customers, gt_orders):
+            grouped.setdefault(customer, []).append(gt_order)
+        for customer, group in grouped.items():
+            if g_order.cancelled:  # the email cancels the order: nothing may be filled from it
+                for gt_order in group:
+                    gt_order.status = "Rejected"
+                    for item in gt_order.order_lines:
+                        item.line_status = "Rejected"
+            statuses = [gt.status for gt in group]
+            order_status = _overall_status(statuses)
+            order_id = stable_hash(
+                f"{normalize_key(customer)}|{','.join(gt.gt_number for gt in group)}"
+                f"|{round(sum(gt.total_price for gt in group), 2)}"
+            )[:10]
+            orders.append(
+                ReconciledOrder(
+                    order_id=order_id,
+                    customer=customer,
+                    channel=g_order.channel or "GT",
+                    currency=currency,
+                    snapshots=[],
+                    final_snapshots=[],
+                    gt_orders=group,
+                    total_quantity=round(sum(gt.total_quantity for gt in group), 4),
+                    total_order_value=round_money(sum(gt.total_price for gt in group)) or 0.0,
+                    order_status=order_status,
+                    reconciliation={
+                        "extractor": "gemini",
+                        "notes": g_order.notes,
+                        **({"cancelled": g_order.notes or "the email cancels this order"} if g_order.cancelled else {}),
+                    },
+                    source_files=source_files,
+                    notes=[g_order.notes] if g_order.notes else [],
+                )
             )
-        )
     return orders
 
 

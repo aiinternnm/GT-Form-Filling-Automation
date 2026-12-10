@@ -1,0 +1,187 @@
+{
+  "cases": [
+    {
+      "name": "lakeshore_sheet",
+      "files": [
+        "22nd Nov Lakeshore PO.xlsx"
+      ],
+      "verified": true,
+      "note": "Lakeshore store sheet (Excel): 16 Shibuya / Springfield / Cairo ... sets",
+      "expected": {
+        "orders": [
+          {
+            "customer_contains": [
+              "lakeshore"
+            ],
+            "qty": 33,
+            "value": 212967,
+            "lines": 16
+          }
+        ]
+      }
+    },
+    {
+      "name": "sri_globus_gt_sample",
+      "files": [
+        "GT sample (Bhavya).mhtml"
+      ],
+      "verified": true,
+      "note": "Sri Globus, two GTs (GT161026A2R + A2T) in a system email",
+      "expected": {
+        "orders": [
+          {
+            "customer_contains": [
+              "globus"
+            ],
+            "qty": 561,
+            "value": 948750,
+            "lines": 4
+          }
+        ]
+      }
+    },
+    {
+      "name": "amicus_free_text",
+      "files": [
+        "NASHER MILES PRIVATE LIMITED Mail  Fwd_ Confirmed B2B order of Amicus Technology Pvt Ltd_Purchase Confirmation – Salzburg 44L Cabin Bags.mhtml"
+      ],
+      "verified": true,
+      "note": "Amicus: the order is a sentence in the email (31 pcs at 2300/-)",
+      "expected": {
+        "orders": [
+          {
+            "customer_contains": [
+              "amicus"
+            ],
+            "qty": 31,
+            "value": 71300,
+            "lines": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "nexus_missing_sheet",
+      "files": [
+        "NASHER MILES PRIVATE LIMITED Mail - Fwd_ PO Nexus 27th Nov. Top Priority.pdf"
+      ],
+      "verified": true,
+      "note": "Nexus: the email only says 'process the attached PO'; the sheet was not supplied",
+      "expected": {
+        "no_order": true
+      }
+    },
+    {
+      "name": "sri_globus_po_sheet",
+      "files": [
+        "NASHER MILES PRIVATE LIMITED Mail - Fwd_ PO-Sri Globus-18th NOv.mhtml",
+        "Sri Globus PO 18th Nov.xlsx"
+      ],
+      "verified": true,
+      "note": "Sri Globus PO: email + Excel with a header split over two rows, S2 sets, a free packing cube",
+      "expected": {
+        "orders": [
+          {
+            "customer_contains": [
+              "globus"
+            ],
+            "qty": 301,
+            "value": 1297306.25,
+            "lines": 21
+          }
+        ]
+      }
+    },
+    {
+      "name": "ginza_cancelled",
+      "files": [
+        "NASHER MILES PRIVATE LIMITED Mail - Fwd_ Top priority B2b Order- 65nos of Ginza Pro. Blue.pdf"
+      ],
+      "verified": true,
+      "note": "Ginza Pro order whose newest message says it is cancelled",
+      "expected": {
+        "orders": [
+          {
+            "customer_contains": [
+              "rajendra"
+            ],
+            "qty": 65,
+            "value": 211250,
+            "lines": 1
+          }
+        ],
+        "cancelled": true
+      }
+    },
+    {
+      "name": "saravana_two_stores",
+      "files": [
+        "NASHER MILES PRIVATE LIMITED Mail - Fwd_ Urgent - Saravana T Nagar and Padi PO Dated 13th Nov.pdf",
+        "Saravana Padi PO 13th Nov.xlsx",
+        "Saravana T Nagar PO 13th NOv.xlsx"
+      ],
+      "verified": true,
+      "note": "Saravana: one email + one sheet per store (Padi, T Nagar) = two parties",
+      "expected": {
+        "orders": [
+          {
+            "customer_contains": [
+              "padi"
+            ],
+            "qty": 30,
+            "value": 92187.6,
+            "lines": 30
+          },
+          {
+            "customer_contains": [
+              "t nagar"
+            ],
+            "qty": 46,
+            "value": 108088.72,
+            "lines": 38
+          }
+        ]
+      }
+    },
+    {
+      "name": "gt_created_sri_globus",
+      "files": [
+        "NASHER MILES PRIVATE LIMITED Mail - 📝 GT Order Created -- GT271126A4R -- Sri Globus Marketing.pdf"
+      ],
+      "verified": true,
+      "note": "GT Order Created system email, GT271126A4R",
+      "expected": {
+        "orders": [
+          {
+            "customer_contains": [
+              "globus"
+            ],
+            "qty": 5,
+            "value": 4250,
+            "lines": 5
+          }
+        ]
+      }
+    },
+    {
+      "name": "gt_created_sawanriya",
+      "files": [
+        "NASHER MILES PRIVATE LIMITED Mail - 📝 GT Order Created -- GT281126A2 -- Sawanriya Bag House Enterprises.pdf"
+      ],
+      "verified": true,
+      "note": "GT Order Created system email, GT281126A2 (24 lines)",
+      "expected": {
+        "orders": [
+          {
+            "customer_contains": [
+              "sawanriya"
+            ],
+            "qty": 28,
+            "value": 26737.2,
+            "lines": 24
+          }
+        ]
+      }
+    }
+  ]
+}

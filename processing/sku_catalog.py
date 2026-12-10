@@ -122,6 +122,12 @@ class Resolution:
 # --------------------------------------------------------------------------
 
 
+# "S2", "S-2", "set of 2", "2 pc set": a pair, sizes not named
+_PAIR_WORDING = re.compile(r"(?<![a-z0-9])s[\s\-]?2(?![a-z0-9])|\bset\s+of\s+2\b|\b2\s*(?:pc|pcs|piece|pieces)\s+set\b")
+# a catalogue description ending in a two-size range: NM_Oslo_Black_Gold_20-26, ..._24-28
+_TWO_SIZE_SET = re.compile(r"_\d{2}-\d{2}(?:_V)?\s*$", re.IGNORECASE)
+
+
 def _camel_split(text: str) -> str:
     return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
 
@@ -338,6 +344,12 @@ class SkuCatalog:
         text = (text or "").strip()
         if not text:
             return Resolution("not_found", reason="empty product text")
+        # A bracketed remark ("... S4 ( Free with Stockholm S-3)") is not part of the product name.
+        text = re.sub(r"\([^)]*\b(?:free|foc|gift|complimentary|bonus)\b[^)]*\)", " ", text, flags=re.IGNORECASE).strip()
+        text = re.sub(r"\s+", " ", text)
+        pair = _PAIR_WORDING.search(" " + text.lower().replace("_", " ") + " ")
+        if pair and not re.search(r"(?<!\d)(?:20|24|28|44|55|65|75|76|108)(?!\d)", text):
+            return self._resolve_pair(text, pair)
 
         # 1. a real SKU code anywhere in the text
         for token in re.findall(r"[A-Za-z0-9_\-]{6,}", text):
@@ -409,6 +421,26 @@ class SkuCatalog:
             size=size,
             size_label=SIZE_LABELS.get(size),
             reason=f"{len({e.sku for e in best})} SKUs fit equally well",
+            candidates=self._cands(best),
+        )
+
+    def _resolve_pair(self, text: str, pair: "re.Match[str]") -> Resolution:
+        """"Oslo Black Gold S2" / "set of 2": the product's two-size set, when it has only one."""
+        wording = (" " + text.lower().replace("_", " ") + " ").replace(pair.group(0), " ")
+        query = set(_query_tokens(wording))
+        if not query:
+            return Resolution("not_found", reason="no product name/colour words to match")
+        pool = [e for e in self.entries if query <= e.tokens and _TWO_SIZE_SET.search(e.description)]
+        if not pool:
+            return Resolution("not_found", reason=f"no two-size set matches {sorted(query)}")
+        pool = self._prefer(pool)
+        best_extra = min(_unmatched(e, query) for e in pool)
+        best = [e for e in pool if _unmatched(e, query) == best_extra]
+        if len({e.sku for e in best}) == 1:
+            return self._resolution("resolved", best[0], "set of 2 (the product's only two-size set)")
+        return Resolution(
+            "ambiguous",
+            reason=f"set of 2: {len({e.sku for e in best})} two-size sets fit {sorted(query)}",
             candidates=self._cands(best),
         )
 

@@ -180,7 +180,7 @@ def test_employees_named_in_the_email_are_not_taken_for_the_customer():
     )
     names = {n: n for n in ["Ramakanth Chakravartula", "CROSSWORD BOOKSTORES PRIVATE LIMITED"]}
     assert parties.find_party_in_text(text, names) is None  # two parties fit equally well
-    assert parties.staff_names(text) == {"ramakanth chakravartula"}
+    assert parties.staff_names(text) == {"ramakanth chakravartula", "ramakanth"}
     assert (
         parties.find_party_in_text(text, names, exclude=parties.staff_names(text))
         == "CROSSWORD BOOKSTORES PRIVATE LIMITED"
@@ -209,6 +209,145 @@ def test_alias_names_are_left_for_the_alias_to_resolve(tmp_path, monkeypatch):
     aliases.write_text('{"Amicus Technology Pvt Ltd": "Test Party Name"}', encoding="utf-8")
     monkeypatch.setattr(form_filler, "PARTY_ALIASES_PATH", aliases)
     assert parties.snap_to_form_party("Amicus Technology Pvt Ltd", path) is None
+
+
+# ---- one sheet per store (2026-12-08: "Saravana T Nagar" / "Saravana Padi") -------------------
+
+STORES = [
+    "THE LEGEND NEW SARAVANA STORES (T Nagar)",
+    "The Legend New Saravana Stores Bramandamaai (PADI)",
+    "The Legend New Saravana Stores Bramandamaai (Park Road)",
+    "Ramakanth Chakravartula",
+    "PVS EXPRESS",
+    "AMIT ENTERPRISES",
+    "Priority Logistics pvt Ltd",
+    "CROSSWORD BOOKSTORES PRIVATE LIMITED",
+    "Harris",
+]
+
+
+def test_store_shorthand_in_a_file_name_points_to_exactly_one_party():
+    names = {n: n for n in STORES}
+    assert parties.find_party_partial("Saravana T Nagar PO 13th NOv", names) == STORES[0]
+    assert parties.find_party_partial("Saravana Padi PO 13th Nov", names) == STORES[1]
+    assert parties.find_party_partial("Saravana Park Road", names) == STORES[2]
+    # not enough to choose: three stores fit "Saravana", and the subject names two stores
+    assert parties.find_party_partial("Saravana", names) is None
+    assert parties.find_party_partial("Urgent - Saravana T Nagar and Padi PO Dated 13th Nov", names) is None
+    # one word of a two-word party, or office words, never identify a customer
+    assert parties.find_party_partial("Express Avenue Chennai Order", names) is None
+    assert parties.find_party_partial("PO Nexus 27th Nov Top Priority", names) is None
+    assert parties.find_party_partial("Crossword Kemps Corner", names) == STORES[7]
+
+
+def test_unnamed_sender_address_does_not_make_the_signature_a_customer():
+    text = (
+        "From: <ramakanth@nashermiles.com>\nPl process the attached PO\n"
+        "Ramakanth Chakravartula\nRegional Sales Manager - South"
+    )
+    names = {n: n for n in STORES}
+    assert parties.find_party_in_text(text, names) == "Ramakanth Chakravartula"  # the old bug
+    assert parties.find_party_in_text(text, names, exclude=parties.staff_names(text)) is None
+    # a business that merely shares a staff word is still recognised
+    assert "ramakanth" in parties.staff_names("x <ramakanth@nashermiles.com>")
+    amit = {"AMIT ENTERPRISES": "AMIT ENTERPRISES"}
+    assert parties.find_party_in_text("order for amit enterprises", amit, exclude={"amit"}) == "AMIT ENTERPRISES"
+
+
+def test_gemini_customer_wording_with_a_store_snaps_to_that_store(tmp_path, monkeypatch):
+    path = tmp_path / "pl.json"
+    parties.save_party_list(STORES, path)
+    monkeypatch.setattr(parties, "PARTY_LIST_PATH", path)
+    assert parties.snap_to_form_party("Saravana T Nagar", path) == STORES[0]
+    assert parties.snap_to_form_party("Saravana Padi", path) == STORES[1]
+    assert parties.snap_to_form_party("Saravana", path) is None  # three stores: left as written
+    assert parties.snap_to_form_party("Nexus", path) is None
+
+
+def _gt(number, qty, value):
+    from processing.models import GTOrder, OrderLine
+
+    line = OrderLine(SKU="NMH80263CS", Quantity=qty, Unit_Price=value / qty, Total_Cost_Price=value)
+    return GTOrder(gt_number=number, order_lines=[line], total_quantity=qty, total_price=value)
+
+
+def test_a_gemini_order_that_merged_two_stores_is_split_by_python_s_sheet_parties(tmp_path, monkeypatch):
+    path = tmp_path / "pl.json"
+    parties.save_party_list(STORES, path)
+    monkeypatch.setattr(parties, "PARTY_LIST_PATH", path)
+    unit = main_module.Unit("u", [], [], [])
+    unit.python_orders = [
+        NS(customer=STORES[1], total_quantity=30, total_order_value=92187.6),
+        NS(customer=STORES[0], total_quantity=46, total_order_value=108088.72),
+    ]
+    merged = NS(
+        customer="Saravana", reconciliation={}, order_id="x",
+        gt_orders=[_gt("N/A", 30, 92187.6), _gt("N/A", 46, 108088.72)],
+        total_quantity=76, total_order_value=200276.32,
+    )
+    import dataclasses
+
+    # ReconciledOrder is a dataclass; use a lightweight stand-in that supports replace()
+    from processing.models import ReconciledOrder
+
+    order = ReconciledOrder(
+        order_id="x", customer="Saravana", channel="GT", currency="INR", snapshots=[],
+        final_snapshots=[], gt_orders=merged.gt_orders, total_quantity=76,
+        total_order_value=200276.32, order_status="Unknown", reconciliation={},
+        source_files=[],
+    )
+    result = main_module._split_by_python_parties([order], unit)
+    assert [(o.customer, o.total_quantity) for o in result] == [(STORES[1], 30), (STORES[0], 46)]
+    assert all("split by store" in o.reconciliation["customer_source"] for o in result)
+
+    # an order for a known party, or numbers that match nothing, is never touched
+    known = dataclasses.replace(order, customer=STORES[0])
+    assert main_module._split_by_python_parties([known], unit) == [known]
+    unit.python_orders[0].total_quantity = 31
+    assert main_module._split_by_python_parties([order], unit) == [order]
+
+
+def test_each_sheet_takes_its_party_from_its_own_file_name():
+    def sheet(name):
+        table = _table([["NMH80353CS", "5", "1550", "7750"]], ["SKU", "Qty", "Rate", "Value"])
+        return _document("x", [table], name, "xlsx")
+
+    padi, nagar = sheet("Saravana Padi PO 13th Nov.xlsx"), sheet("Saravana T Nagar PO 13th NOv.xlsx")
+    unit = main_module.Unit("u", [], [padi, nagar], [])
+    names = {n: n for n in STORES}
+    from unittest import mock
+
+    with mock.patch.object(parties, "known_names", return_value=names):
+        assert main_module._document_party_hint(unit, padi) == STORES[1]
+        assert main_module._document_party_hint(unit, nagar) == STORES[0]
+        # both sheets named differently: two parties, so not "one or several orders?"
+        snaps = OrderExtractor().extract(padi) + OrderExtractor().extract(nagar)
+        snaps[0].party, snaps[1].party = STORES[1], STORES[0]
+        unit.snapshots = snaps
+        order = OrderReconciler().reconcile(snaps[:1], [])[0]
+        assert main_module._split_is_ambiguous(unit, order) is None
+        snaps[1].party = STORES[1]  # the same party twice: still ambiguous
+        assert "2 documents" in main_module._split_is_ambiguous(unit, order)
+
+
+def test_gemini_delivery_groups_of_different_stores_become_separate_orders():
+    from processing import gemini_extractor as gx
+
+    def group(customer, qty):
+        return gx.GGT(
+            gt_number="N/A", customer=customer,
+            lines=[gx.GLine(sku="NMH80263CS", quantity=qty, unit_price=100, total_price=100 * qty)],
+        )
+
+    result = gx.GResult(orders=[gx.GOrder(customer="Saravana", gts=[
+        group("Saravana Padi", 3), group("Saravana T Nagar", 5), group(None, 1),
+    ])])
+    orders = gx.to_reconciled_orders(result, [])
+    assert sorted((o.customer, o.total_quantity) for o in orders) == [
+        ("Saravana", 1), ("Saravana Padi", 3), ("Saravana T Nagar", 5),
+    ]
+    assert len({o.order_id for o in orders}) == 3
+    assert "ONE SHEET PER STORE" in gx.PROMPT
 
 
 # ---- form -----------------------------------------------------------------------------------

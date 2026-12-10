@@ -110,8 +110,10 @@ placeholder (Amicus is mapped to it temporarily in the alias file).
 re-picks if not; when the form demands a Customer Code (e.g. Crossword) it reads the code from the
 form's message, enters it and retries; it keeps the delivery address taken from the email instead
 of the Vinculum ship-to; a preview that does not open is reported as a failure with the form's own
-message. Prices: the form's price is GST-inclusive; if an email price is above the form's own, the
-form keeps its price and a warning is printed - check those lines in the preview.
+message. Prices: the form's price (CSP) is GST-inclusive; the email's net price is entered as the discount that
+reproduces it (a price above the CSP becomes a negative discount, a free / token-price item is typed as the CSP)
+and every line total is read back from the form before Preview. Unusual lines are listed as CHECK lines.
+See GT_Order_Automation_Guide.pdf (Part 9).
 
 **Failures are sorted:** every failed file lands in `inbox/failed/<reason>/<run_id>/` with a
 `.error.txt` saying what to fix, and the problem is logged in `output/logs/errors.log`.
@@ -208,7 +210,7 @@ Reports go to `output/reports/`, logs to `output/logs/` (and `gemini/logs/`).
 python -m pytest -q
 ```
 
-194 tests; they use a temporary folder and never touch Gemini, the browser or your real inbox.
+315 tests; they use a temporary folder and never touch Gemini, the browser or your real inbox.
 
 The end-to-end tests use the samples in `tests/fixtures/` (with `--no-gemini --no-move --no-fill`) and assert:
 
@@ -226,6 +228,8 @@ Out of scope: confirming/submitting the order, web UI, database, LMS/e-commerce
 integration, and live email fetching.
 
 Full technical notes: `PROJECT_CONTEXT.md`.
-#   G T - F o r m - F i l l i n g - A u t o m a t i o n  
- #   G T - F o r m - F i l l i n g - A u t o m a t i o n  
+#   G T - F o r m - F i l l i n g - A u t o m a t i o n 
+ 
+ #   G T - F o r m - F i l l i n g - A u t o m a t i o n 
+ 
  

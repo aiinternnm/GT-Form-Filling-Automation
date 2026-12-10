@@ -1,0 +1,4 @@
+{"time": "2026-12-09T13:14:57", "cases": 9, "python": {"cases_ok": 8, "fields_ok": 42, "fields": 43}}
+{"time": "2026-12-09T13:17:32", "cases": 9, "python": {"cases_ok": 8, "fields_ok": 42, "fields": 43}, "gemini": {"cases_ok": 8, "fields_ok": 45, "fields": 46}, "silently_wrong": 1}
+{"time": "2026-12-09T13:18:06", "cases": 9, "python": {"cases_ok": 8, "fields_ok": 42, "fields": 43}, "gemini": {"cases_ok": 9, "fields_ok": 46, "fields": 46}, "silently_wrong": 0}
+{"time": "2026-12-09T16:32:12", "cases": 9, "python": {"cases_ok": 8, "fields_ok": 42, "fields": 43}}

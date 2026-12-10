@@ -205,3 +205,43 @@ def test_real_masterlist_resolves_the_three_forwarded_emails():
     assert real.resolve("Salzburg 55cm (Cabin) - Blk-Org").sku == "NMHPP0216FS"
     assert real.resolve("Nile 55cm Blk").sku == "NMH80423CS"
     assert real.resolve("Cairo 55cm Navy Blue").sku == "NMH81158FS"
+
+
+# ---- "S2" pairs and bracketed remarks -----------------------------------------------------
+
+EXTRA_ROWS = [
+    ("NMH2409346HS", "NM_Oslo_Black_Gold_20"),
+    ("NMH2409346HM", "NM_Oslo_Black_Gold_26"),
+    ("NMH2409346HSM", "NM_Oslo_Black_Gold_20-26"),
+    ("NMH240936JSM_", "NM_Oslo_Grey_20-26"),
+    ("NMTB82123CM", "NM_PackingCube_Black_S4"),
+]
+
+
+@pytest.fixture(scope="module")
+def pair_catalog() -> SkuCatalog:
+    entries = []
+    for sku, description in ROWS + EXTRA_ROWS:
+        tokens, core, size, virtual = _entry_tokens(description)
+        entries.append(CatalogEntry(sku, description, size, tokens, core, virtual=virtual))
+    return SkuCatalog(entries)
+
+
+@pytest.mark.parametrize(
+    "wording,sku",
+    [
+        ("NM_Oslo_Black_Gold_S2", "NMH2409346HSM"),
+        ("NM_Oslo_Grey_S2", "NMH240936JSM_"),
+        ("Oslo Grey set of 2", "NMH240936JSM_"),
+        ("NM_PackingCube_Black_S4 ( Free with Stockholm S-3)", "NMTB82123CM"),
+    ],
+)
+def test_pairs_and_bracketed_remarks_resolve(pair_catalog, wording, sku):
+    result = pair_catalog.resolve(wording)
+    assert result.ok and result.sku == sku, result
+
+
+def test_a_pair_is_ambiguous_when_the_product_has_two_two_size_sets(pair_catalog):
+    # Salzburg Black Orange has 20-24 AND 24-28: "S2" does not say which
+    result = pair_catalog.resolve("NM_Salzburg_Black_Orange_S2")
+    assert result.status == "ambiguous"
